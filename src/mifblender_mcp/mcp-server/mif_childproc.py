@@ -190,15 +190,50 @@ def alive(pid):
             return bool(_k32.GetExitCodeProcess(h, ctypes.byref(code))) and code.value == _STILL_ACTIVE
         finally:
             _k32.CloseHandle(h)
+    return posix_image(pid) is not None
+
+
+def _stat_image(text):
+    """Linux stat holds both the name and state. A name can itself contain parentheses and spaces."""
+    head, sep, tail = text.rpartition(")")
+    if not sep or not tail.strip():
+        return "?"
+    if tail.lstrip()[0] in ("Z", "X"):
+        return None
+    return head.partition("(")[2] or "?"
+
+
+def posix_image(pid, unknown=None):
+    """A live process's name or "?" when unreadable. None when gone. Never reap another caller's child."""
     try:
         os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
+    except (ProcessLookupError, OverflowError):
+        return None
     except PermissionError:
-        return True
+        return "?"
     except OSError:
-        return False
-    return True
+        return unknown
+    if IS_MACOS:
+        info = _bsdinfo(pid)
+        if info is not None:
+            return None if info.pbi_status == 5 else "?"       # SZOMB
+    else:
+        try:
+            with open("/proc/%d/stat" % pid, encoding="ascii", errors="replace") as fh:
+                return _stat_image(fh.read())
+        except FileNotFoundError:
+            if os.path.isdir("/proc/self"):
+                return None
+        except OSError:
+            return "?"
+    try:
+        result = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, timeout=2, **hidden())
+    except (OSError, subprocess.SubprocessError):
+        return "?"
+    state = result.stdout.strip()
+    if not state:
+        return None if result.returncode == 1 else "?"
+    return None if state[:1] in (b"Z", b"X") else "?"
 
 
 def _parents():
@@ -244,6 +279,88 @@ def _parents():
     return out
 
 
+def _process_names():
+    """{pid: executable name} for every process, or {} when the table cannot be read (macOS: {})."""
+    out = {}
+    if IS_WINDOWS:
+        snap = _k32.CreateToolhelp32Snapshot(_TH32CS_SNAPPROCESS, 0)
+        if not snap or snap == wintypes.HANDLE(-1).value:
+            return out
+        try:
+            e = _PROCESSENTRY32W()
+            e.dwSize = ctypes.sizeof(e)
+            ok = _k32.Process32FirstW(snap, ctypes.byref(e))
+            while ok:
+                out[int(e.th32ProcessID)] = str(e.szExeFile)
+                ok = _k32.Process32NextW(snap, ctypes.byref(e))
+        finally:
+            _k32.CloseHandle(snap)
+        return out
+    if os.path.isdir("/proc"):
+        for d in os.listdir("/proc"):
+            if d.isdigit():
+                try:
+                    with open("/proc/%s/comm" % d, encoding="utf-8", errors="replace") as fh:
+                        out[int(d)] = fh.read().strip()
+                except OSError:
+                    continue
+    return out
+
+
+def heavy_processes(name="blender", min_bytes=1 << 30, skip=(), limit=10):
+    """The processes whose executable name holds `name`, using at least min_bytes each (memory_bytes), largest first:
+    [{pid, exe, memoryBytes}]. What else held the machine's memory when a job ran out of it."""
+    rows = []
+    for pid, exe in _process_names().items():
+        if pid in skip or name not in str(exe).lower():
+            continue
+        size = memory_bytes(pid)
+        if size and size >= min_bytes:
+            rows.append({"pid": pid, "exe": exe, "memoryBytes": int(size)})
+    return sorted(rows, key=lambda r: -r["memoryBytes"])[:limit]
+
+
+# OUT OF MEMORY, AS A CHILD'S LOG SAYS IT (1.5.6, found 2026-12-06): a 2240 x 7488 four-map bake failed on its last map with
+# "Error reading tiles from file"; only its bake.log said why - OpenEXR "Unable to allocate 1900544 bytes"
+# (EXR_ERR_OUT_OF_MEMORY) on Cycles' tile buffer, while three other Blenders held ~16 GB each of 64 GB.
+OOM_MARKERS = ("EXR_ERR_OUT_OF_MEMORY", "Unable to allocate", "out of memory", "Out of memory", "MemoryError",
+               "std::bad_alloc", "CUDA_ERROR_OUT_OF_MEMORY", "Failed to allocate")
+
+
+def out_of_memory_in(log_path, tail_bytes=262144):
+    """The first line of a log's tail that says the process ran out of memory, or None (unreadable log: None)."""
+    try:
+        with open(log_path, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            fh.seek(max(0, fh.tell() - tail_bytes))
+            text = fh.read().decode("utf-8", "replace")
+    except (OSError, TypeError, ValueError):
+        return None
+    for line in text.splitlines():
+        if any(m in line for m in OOM_MARKERS):
+            return line.strip()[:300]
+    return None
+
+
+def memory_report(log_path, skip=(), watch=None):
+    """When a job's log names out-of-memory: {line, availableBytes, totalBytes, otherHeavyBlenders} - free memory is
+    read now (at the status call, the nearest this can get to the failure). None when the log says nothing of memory.
+
+    A job the watchdog ended past its own limit writes nothing to its log (2026-12-23: a bake stopped at memoryLimitGB
+    answered only "exit 1, read the log"), so `watch`, the job's Watch, is read when the log says nothing."""
+    line = out_of_memory_in(log_path)
+    if line is None and watch is not None:
+        watch.done.wait(3.0)                    # the process is gone before the watchdog has written down why
+        if watch.killed:
+            line = ("MifBlender stopped it at %.1f GB, past its %.1f GB memory limit (memoryLimitGB, or "
+                    "MIF_CHILD_JOB_MEMORY_GB, raises it)" % (watch.killed["bytes"] / 1024.0 ** 3,
+                                                         watch.killed["limit"] / 1024.0 ** 3))
+    if line is None:
+        return None
+    return {"line": line, "availableBytes": available_memory_bytes(), "totalBytes": physical_memory_bytes(),
+            "otherHeavyBlenders": heavy_processes(skip=skip)}
+
+
 def started(pid):
     """When process `pid` was created, as a number that orders processes (Windows: 100 ns ticks since 1601; macOS:
     microseconds since 1970; Linux: clock ticks since boot), or None when it cannot be read."""
@@ -269,6 +386,17 @@ def started(pid):
             return int(fh.read().decode("utf-8", "replace").rsplit(")", 1)[1].split()[19])
     except (OSError, ValueError, IndexError):
         return None
+
+
+def thread_args(argv=None):
+    """["-t", "N"] when this Blender was started with a thread limit, else []: a job it starts keeps to the same one.
+    (Found 2026-12-25: a bake job of a Blender run with -t 4 took every core of a shared machine.)"""
+    argv = list(sys.argv if argv is None else argv)
+    argv = argv[:argv.index("--")] if "--" in argv else argv
+    for flag, value in zip(argv, argv[1:]):
+        if flag in ("-t", "--threads") and value.isdigit():
+            return ["-t", value]
+    return []
 
 
 def tree(pid):
@@ -339,6 +467,226 @@ def memory_bytes(pid):
     except (OSError, ValueError, IndexError):
         return None
     return None
+
+
+def process_memory(pid):
+    """{workingSet, peakWorkingSet, private, peakPrivate} in bytes and why any is None: ({...}, {name: reason}).
+
+    Both kinds are answered because they differ by far, and a budget has to choose one knowingly: the working set is the
+    physical memory held now, private bytes are what the machine's commit limit counts (Windows), the physical footprint
+    (macOS), or the pages no other process shares (Linux, smaps_rollup)."""
+    out = {"workingSet": None, "peakWorkingSet": None, "private": None, "peakPrivate": None}
+    why = {}
+    if IS_WINDOWS:
+        h = _k32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION | _PROCESS_VM_READ, False, int(pid)) or \
+            _k32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if h:
+            try:
+                c = _PMC_EX()
+                c.cb = ctypes.sizeof(c)
+                if _psapi.GetProcessMemoryInfo(h, ctypes.byref(c), c.cb):
+                    out = {"workingSet": int(c.WorkingSetSize), "peakWorkingSet": int(c.PeakWorkingSetSize),
+                           "private": int(c.PrivateUsage), "peakPrivate": int(c.PeakPagefileUsage)}
+            finally:
+                _k32.CloseHandle(h)
+    elif IS_MACOS:
+        r = _RUSAGE_V0()
+        if _sys.proc_pid_rusage(int(pid), _RUSAGE_INFO_V0, ctypes.byref(r)) == 0:
+            out.update(workingSet=int(r.ri_resident_size), private=int(r.ri_phys_footprint))
+        why["peakPrivate"] = "macOS keeps no peak of the footprint in the figure read here"
+        if int(pid) == os.getpid():
+            import resource                                          # noqa: PLC0415
+            out["peakWorkingSet"] = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)      # bytes on macOS
+        else:
+            why["peakWorkingSet"] = "macOS answers a peak only for the process that asks"
+    else:
+        rows = _proc_kb("/proc/%d/status" % int(pid), ("VmRSS", "VmHWM"))
+        out.update(workingSet=rows.get("VmRSS"), peakWorkingSet=rows.get("VmHWM"))
+        rows = _proc_kb("/proc/%d/smaps_rollup" % int(pid), ("Private_Clean", "Private_Dirty", "Private_Hugetlb"))
+        if "Private_Dirty" in rows:
+            out["private"] = sum(rows.values())
+        why["peakPrivate"] = "Linux keeps no peak of a process's private pages, only of its resident set"
+    for k, v in out.items():
+        if v is None:
+            why.setdefault(k, "the operating system did not answer it for process %s" % pid)
+    return out, why
+
+
+def _proc_kb(path, names):
+    """{name: bytes} of the named "Name:  123 kB" lines of a /proc file; empty when it cannot be read."""
+    out = {}
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                key, _, rest = line.partition(":")
+                if key in names:
+                    out[key] = int(rest.split()[0]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return out
+
+
+def graphics_memory(pid):
+    """({dedicated, shared, adapters, source}, None) for one process, in bytes, or (None, why). shared is None where the
+    source has no such figure.
+
+    Windows: the "GPU Process Memory" performance counters Task Manager shows, summed over the adapters. Linux: the NVIDIA
+    driver's own list (libnvidia-ml), else the kernel's per-client figures (/proc/<pid>/fdinfo, AMD and Intel). A process
+    that holds none is not in those lists, and that is said rather than answered as zero."""
+    try:
+        if IS_WINDOWS:
+            return _graphics_memory_pdh(int(pid))
+        if IS_MACOS:
+            return None, "macOS answers no graphics memory per process; the memory is shared with the processor's"
+        out, why = _graphics_memory_nvml(int(pid))
+        if out is None:
+            drm = drm_fdinfo_memory("/proc/%d/fdinfo" % int(pid))
+            if drm is not None:
+                return drm, None
+        return out, why
+    except Exception as exc:  # noqa: BLE001 - a driver library that misbehaves must not fail the report
+        return None, "reading graphics memory failed: %s: %s" % (type(exc).__name__, exc)
+
+
+def _graphics_memory_pdh(pid):
+    more_data, no_data, fmt_large = 0x800007D2, 0x800007D5, 0x400
+    none_here = ("Windows has no \"GPU Process Memory\" counter for this process: it has not used the graphics card "
+                 "(a background Blender draws nothing until it renders)")
+
+    class _Item(ctypes.Structure):              # PDH_FMT_COUNTERVALUE_ITEM_W with the 64-bit member of its union
+        _fields_ = [("name", ctypes.c_wchar_p), ("status", wintypes.DWORD), ("value", ctypes.c_longlong)]
+
+    pdh = ctypes.WinDLL("pdh")
+    pdh.PdhOpenQueryW.argtypes = [wintypes.LPCWSTR, ctypes.c_size_t, ctypes.POINTER(ctypes.c_void_p)]
+    pdh.PdhAddEnglishCounterW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR, ctypes.c_size_t,
+                                          ctypes.POINTER(ctypes.c_void_p)]
+    pdh.PdhCollectQueryData.argtypes = [ctypes.c_void_p]
+    pdh.PdhCloseQuery.argtypes = [ctypes.c_void_p]
+    pdh.PdhGetFormattedCounterArrayW.argtypes = [ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
+                                                 ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p]
+
+    def failed(step, code):
+        code &= 0xFFFFFFFF
+        return None, none_here if code == no_data else "%s the \"GPU Process Memory\" counters failed (0x%08x)" % (step, code)
+
+    query = ctypes.c_void_p()
+    code = pdh.PdhOpenQueryW(None, 0, ctypes.byref(query))
+    if code:
+        return failed("opening", code)
+    try:
+        counters = []
+        for name in ("Dedicated Usage", "Shared Usage"):
+            c = ctypes.c_void_p()
+            # one instance per adapter: pid_<pid>_luid_<high>_<low>_phys_<n>; the English name holds in any language
+            code = pdh.PdhAddEnglishCounterW(query, "\\GPU Process Memory(pid_%d_*)\\%s" % (pid, name), 0, ctypes.byref(c))
+            if code:
+                return failed("adding", code)
+            counters.append(c)
+        code = pdh.PdhCollectQueryData(query)
+        if code:
+            return failed("collecting", code)
+        sums, adapters = [], 0
+        for c in counters:
+            size, count = wintypes.DWORD(0), wintypes.DWORD(0)
+            code = pdh.PdhGetFormattedCounterArrayW(c, fmt_large, ctypes.byref(size), ctypes.byref(count), None)
+            if code & 0xFFFFFFFF != more_data or not size.value:
+                return failed("sizing", code or no_data)
+            block = (_Item * (size.value // ctypes.sizeof(_Item) + 1))()     # the names follow the items in the block
+            size = wintypes.DWORD(ctypes.sizeof(block))
+            code = pdh.PdhGetFormattedCounterArrayW(c, fmt_large, ctypes.byref(size), ctypes.byref(count), block)
+            if code:
+                return failed("reading", code)
+            good = [int(block[i].value) for i in range(count.value) if block[i].status in (0, 1)]
+            if not good:
+                return None, none_here
+            sums.append(sum(good))
+            adapters = max(adapters, len(good))
+        return {"dedicated": sums[0], "shared": sums[1], "adapters": adapters,
+                "source": "Windows' GPU Process Memory counters"}, None
+    finally:
+        pdh.PdhCloseQuery(query)
+
+
+def _graphics_memory_nvml(pid):
+    import ctypes as ct                                              # noqa: PLC0415 - Linux imports it nowhere else
+    try:
+        nv = ct.CDLL("libnvidia-ml.so.1")
+    except OSError:
+        return None, ("no driver here answers graphics memory per process (no NVIDIA library, and the kernel lists no "
+                      "graphics client of this process)")
+
+    class _Info(ct.Structure):                  # nvmlProcessInfo_t, as the _v3 calls fill it
+        _fields_ = [("pid", ct.c_uint), ("used", ct.c_ulonglong), ("gpuInstance", ct.c_uint), ("computeInstance", ct.c_uint)]
+
+    if nv.nvmlInit_v2():
+        return None, "the NVIDIA driver library did not start"
+    try:
+        n = ct.c_uint(0)
+        nv.nvmlDeviceGetCount_v2(ct.byref(n))
+        total, adapters = 0, 0
+        for i in range(n.value):
+            dev = ct.c_void_p()
+            if nv.nvmlDeviceGetHandleByIndex_v2(i, ct.byref(dev)):
+                continue
+            best = None                         # a process on both lists is one holding, named twice
+            for fn in ("nvmlDeviceGetComputeRunningProcesses_v3", "nvmlDeviceGetGraphicsRunningProcesses_v3"):
+                call = getattr(nv, fn, None)
+                if call is None:
+                    continue
+                count = ct.c_uint(256)
+                rows = (_Info * 256)()
+                if call(dev, ct.byref(count), rows):
+                    continue
+                for r in rows[:count.value]:
+                    if r.pid == pid and r.used != 0xFFFFFFFFFFFFFFFF:            # NVML_VALUE_NOT_AVAILABLE
+                        best = max(best or 0, int(r.used))
+            if best is not None:
+                total, adapters = total + best, adapters + 1
+        if not adapters:
+            return None, "the NVIDIA driver lists no graphics memory for this process: it has not used the graphics card"
+        return {"dedicated": total, "shared": None, "adapters": adapters, "source": "the NVIDIA driver (libnvidia-ml)"}, None
+    finally:
+        nv.nvmlShutdown()
+
+
+def drm_fdinfo_memory(folder):
+    """The same answer from the kernel's "drm-" lines in a process's fdinfo folder (AMD, Intel), or None with no client.
+    A client open under several descriptors is counted once, by its drm-client-id."""
+    unit = {"KiB": 1024, "MiB": 1024 ** 2, "B": 1, "": 1}
+    clients = {}
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return None
+    for name in names:
+        try:
+            with open(os.path.join(folder, name), encoding="utf-8", errors="replace") as fh:
+                rows = dict((k.strip(), v.strip()) for k, _, v in (ln.partition(":") for ln in fh) if k.startswith("drm-"))
+        except OSError:
+            continue
+        if "drm-client-id" not in rows:
+            continue
+        held = {}
+        for key, text in rows.items():
+            word, _, region = key[4:].partition("-")
+            if word not in ("total", "memory", "resident") or not region:
+                continue
+            num, _, suffix = text.partition(" ")
+            if num.isdigit() and suffix in unit:
+                held.setdefault(region, {})[word] = int(num) * unit[suffix]
+        clients[(rows.get("drm-pdev"), rows["drm-client-id"])] = held
+    if not clients:
+        return None
+    dedicated = shared = 0
+    for held in clients.values():
+        for region, words in held.items():
+            size = words.get("resident", words.get("memory", words.get("total", 0)))
+            if region.startswith(("vram", "local")):
+                dedicated += size
+            else:
+                shared += size
+    return {"dedicated": dedicated, "shared": shared, "adapters": len({k[0] for k in clients}),
+            "source": "the kernel's per-client figures (fdinfo)"}
 
 
 def tree_memory_bytes(pid):
@@ -582,8 +930,9 @@ def running():
     return rows
 
 
-def acquire(kind, label=""):
-    """Take a heavy-job slot: (slot id, None) or (None, the jobs holding every slot)."""
+def acquire(kind, label="", series=None):
+    """Take a heavy-job slot: (slot id, None) or (None, the jobs holding every slot). series {index, total}, when the
+    caller runs a queue of jobs, is kept on the slot so a refusal can say how many more follow this one."""
     with _LOCK:
         lock = _registry_lock()
         if lock is None:
@@ -594,7 +943,9 @@ def acquire(kind, label=""):
                 return None, held
             sid = "%d_%d_%d" % (os.getpid(), int(time.time() * 1000), threading.get_ident() % 100000)
             row = {"id": sid, "kind": kind, "label": label, "owner": os.getpid(), "ownerTag": _holder_tag(os.getpid()),
-                   "pid": None, "started": time.strftime("%Y-%m-%dT%H:%M:%S")}
+                   "pid": None, "started": time.strftime("%Y-%m-%dT%H:%M:%S"), "startedEpoch": time.time()}
+            if isinstance(series, dict):
+                row["series"] = {"index": int(series["index"]), "total": int(series["total"])}
             _write_json_atomic(os.path.join(JOBS_DIR, sid + ".json"), row)
             return sid, None
         finally:
@@ -635,11 +986,32 @@ def release(sid):
             pass
 
 
+def holder_rows(held, now=None):
+    """Each slot holder as a caller can plan around it (1.5.6, found 2026-12-06: a 34-job series held the one slot for 20+
+    minutes, and a waiting caller could not tell a 4 s job from a long queue): kind, label, pid, runningSeconds and, when
+    the holder declared a series, seriesIndex, seriesTotal and queuedAfter (the jobs it still has to start)."""
+    now = time.time() if now is None else now
+    rows = []
+    for r in held:
+        row = {"kind": r.get("kind"), "label": r.get("label") or None, "pid": r.get("pid") or r.get("owner"),
+               "started": r.get("started")}
+        if isinstance(r.get("startedEpoch"), (int, float)):
+            row["runningSeconds"] = round(max(0.0, now - r["startedEpoch"]), 1)
+        ser = r.get("series")
+        if isinstance(ser, dict) and isinstance(ser.get("index"), int) and isinstance(ser.get("total"), int):
+            row.update(seriesIndex=ser["index"], seriesTotal=ser["total"], queuedAfter=max(0, ser["total"] - ser["index"]))
+        rows.append(row)
+    return rows
+
+
 def busy_message(kind, held):
-    """The refusal when every slot is taken: what holds them and how to allow more."""
-    names = ", ".join("%s%s (pid %s, since %s)" % (r.get("kind"), (" " + r["label"]) if r.get("label") else "",
-                                                   r.get("pid") or r.get("owner"), r.get("started"))
-                      for r in held) or "?"
+    """The refusal when every slot is taken: what holds them, for how long, how many more a series holder has queued,
+    and how to allow more."""
+    names = ", ".join("%s%s (pid %s, since %s%s%s)" % (
+        r.get("kind"), (" " + r["label"]) if r.get("label") else "", r.get("pid"), r.get("started"),
+        ", running %.0f s" % r["runningSeconds"] if r.get("runningSeconds") is not None else "",
+        ", job %d of %d in a series: %d more queued after it" % (r["seriesIndex"], r["seriesTotal"], r["queuedAfter"])
+        if r.get("seriesTotal") else "") for r in holder_rows(held)) or "?"
     return ("%s not started: %d heavy job(s) already run and the limit is %d at a time (MIF_MAX_CHILD_JOBS) - %s. Wait "
             "for it to end, or stop it, then try again." % (kind, len(held), max_jobs(), names))
 

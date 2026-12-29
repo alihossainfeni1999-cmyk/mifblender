@@ -17,7 +17,7 @@ measured on the copy's own empty cache at the current frame - the cost of one si
 says so.
 
 DATA PATH. obj -> obj.copy() linked to scene.collection -> modifiers' show_viewport toggled on the copy ->
-evaluated_depsgraph_get().update() -> copy.evaluated_get(dg).to_mesh() counted -> to_mesh_clear -> the copy removed.
+evaluated_depsgraph_get().update(), and one read of the mesh -> copy.evaluated_get(dg).to_mesh() counted -> to_mesh_clear -> the copy removed.
 """
 from __future__ import annotations
 
@@ -44,6 +44,9 @@ def _evaluate(tmp, repeat):
         tmp.update_tag(refresh={"DATA"})
         t0 = time.perf_counter()
         dg.update()
+        # a Subdivision at the end of the stack runs only when its mesh is read (performance_profile has the figures):
+        # without the read, level 4 on a ball timed at 0 ms for 575,328 new triangles
+        len(tmp.evaluated_get(dg).data.vertices)
         times.append((time.perf_counter() - t0) * 1000.0)
     ev = tmp.evaluated_get(dg)
     me = ev.to_mesh()

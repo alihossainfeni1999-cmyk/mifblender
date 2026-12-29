@@ -27,7 +27,7 @@ import os
 
 import bpy
 
-from .ops_common import MifOpError, reject_unknown, take_int
+from .ops_common import MifOpError, reject_unknown, take_bool, take_int
 
 # OPS THAT CANNOT CHANGE THE SCENE, so no undo step follows them. Classified 2026-09-16 with audit_mutate_then_deny's
 # own write predicates over every op whose name reads as a query: 42 of 44 showed no write at all, and the other two
@@ -37,7 +37,7 @@ from .ops_common import MifOpError, reject_unknown, take_int
 READ_ONLY_OPS = frozenset({
     "material_users", "objects_in_box",  # L12912 (ops_lookup.py)
     "audit_placement", "book", "call_log", "pick_pixel", "set_game_ready_on_build", "retopo_ring_report", "closest_point_on_mesh", "compare_to_reference", "compositor_info", "curve_measure",
-    "audit_placement", "call_log", "closest_point_on_mesh", "compare_to_reference", "compositor_info", "curve_bend_check", "curve_measure",
+    "audit_placement", "building_rules_check", "call_log", "closest_point_on_mesh", "compare_to_reference", "compositor_info", "curve_bend_check", "curve_measure",
     "describe_material", "describe_op", "evaluate_at_frame", "face_info", "file_info", "gen_status", "image_stats",
     "list_actions", "list_animation_data",
     "list_bones", "list_cameras", "list_collections", "list_constraints", "list_custom_properties", "list_group_nodes",
@@ -94,13 +94,19 @@ UNDO_OPS = frozenset({"undo", "redo", "undo_history", "undo_settings"})
 # those also mark the MCP tool read-only (gen_tool_access), and a file written is not read-only.
 # 2026-12-02: vse_export_edl, vse_export_subtitles and uefn_marker_manifest read the scene (strips, markers) and write
 # a file the same way - read through, nothing in them sets a property or makes a datablock - and were not in the set.
-FILE_ONLY_OPS = frozenset({"render_farm_job", "vse_export_edl", "vse_export_subtitles", "uefn_marker_manifest"})
+# 2026-12-23: render_animation renders in a second Blender from the file on disk and sets nothing here, but it was
+# counted, so rendering the same saved file a second time was refused for unsaved changes that did not exist.
+# 2026-12-25: long_job saves a copy of the session and works on that in a second Blender.
+FILE_ONLY_OPS = frozenset({"long_job", "render_farm_job", "render_animation", "vse_export_edl", "vse_export_subtitles",
+                           "uefn_marker_manifest"})
 # FILE-ONLY BY ACTION (2026-12-02): pose_json, action_json and layout_json EXPORT a file and IMPORT into the scene (a
 # pose written onto bones, a new action, placed objects), so the op's name cannot say which. A call whose action - the
 # value named here when it is left out - is EXPORT is file-only; an IMPORT is a write like any other. begin_poll reads it
 # off the call's params, as it reads a status poll.
 FILE_ONLY_ACTIONS = {"pose_json": "EXPORT", "action_json": "EXPORT", "layout_json": "EXPORT"}
-_CALL = {"endpoint": None, "fileOnly": False}
+# A SCRIPT THAT ONLY READS (2026-12-25, readonly_code.py): run_python pushed a step for every call, so undo {steps: 1} after
+# an edit and a measurement took back the measurement. A call whose code is known to write nothing is a read here.
+_CALL = {"endpoint": None, "fileOnly": False, "readOnly": False}
 # A FILE LOAD REPLACES THE STACK. After it the next write pushes a fresh base.
 RESETS_STACK = frozenset({"open_file", "new_file"})
 # WHAT UNDO CANNOT TAKE BACK: files written to disk and renders. Named in the response when one is in the range undone.
@@ -109,7 +115,8 @@ EXTERNAL_EFFECTS = frozenset({"export_mesh", "export_scene", "save_file", "rende
                               "extract_audio", "asset_bundle", "asset_catalog", "io_roundtrip_check",
                               "uefn_marker_manifest", "render_farm_job", "vse_export_edl",
                               "pose_json", "action_json", "layout_json",
-                              "vse_export_subtitles", "reference_sheet", "clay_gate_sheet"})
+                              "vse_export_subtitles", "reference_sheet", "clay_gate_sheet",
+                              "fidelity_pass"})
 
 _STATE = {"based": False, "journal": [], "cursor": 0, "skipped": None, "writes": 0, "dropped": 0, "unrecorded": 0,
           # Beside "journal", index for index: the journal.py seq of the call each step holds (None for the base step).
@@ -265,8 +272,44 @@ def begin_poll(endpoint, params):
     """server.py, before the call: arm the poll flag, and note whether this call only writes a file (file_only). True
     when this call is a status poll."""
     _POLL.update(active=status_poll(endpoint, params), wrote=False)
-    _CALL.update(endpoint=endpoint, fileOnly=file_only(endpoint, params))
+    _CALL.update(endpoint=endpoint, fileOnly=file_only(endpoint, params), readOnly=reads_only(endpoint, params))
     return _POLL["active"]
+
+
+def reads_only(endpoint, params):
+    """True for a call that cannot change the scene though its op can: run_python with code that only reads
+    (readonly_code.py), or a batch whose every op cannot change it."""
+    if not isinstance(params, dict):
+        return False
+    if endpoint == "batch":
+        ops = params.get("ops")
+        return "variants" not in params and isinstance(ops, list) and len(ops) > 0 and all(
+            isinstance(e, dict) and isinstance(e.get("params") or {}, dict)
+            and not changes_scene(e.get("op") or e.get("endpoint"), e.get("params") or {})
+            and (e.get("op") or e.get("endpoint")) not in ("save_file",) + tuple(UNDO_OPS) for e in ops)
+    if endpoint != "run_python":
+        return False
+    code = params.get("code", params.get("script"))
+    path = params.get("file", params.get("filepath"))
+    if code is None and isinstance(path, str):
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                code = fh.read()
+        except (OSError, UnicodeDecodeError):
+            return False
+    if not isinstance(code, str):
+        return False
+    from . import ops_scene, readonly_code
+    ns = {} if params.get("fresh") is True else ops_scene._run_python_namespace()
+    try:
+        return readonly_code.only_reads(code, ops_scene._names_from_earlier_calls(code, ns))
+    except Exception:                                                         # noqa: BLE001 - unsure is a write
+        return False
+
+
+def _this_reads(endpoint):
+    """Whether the call begin_poll armed is `endpoint` and only reads."""
+    return _CALL["endpoint"] == endpoint and _CALL["readOnly"]
 
 
 def poll_writes(endpoint):
@@ -288,7 +331,7 @@ def before_write(endpoint):
     """Called by server.py before a call that can change the scene: the base step, once per stack."""
     if _POLL["active"] and not _POLL["wrote"]:
         return                                  # a status poll: poll_writes() bases the stack if it comes to write
-    if (endpoint in READ_ONLY_OPS or endpoint in UNDO_OPS or file_only(endpoint) or _STATE["based"]
+    if (endpoint in READ_ONLY_OPS or endpoint in UNDO_OPS or file_only(endpoint) or _this_reads(endpoint) or _STATE["based"]
             or _extension_read(endpoint)):
         return
     if not recording()[0]:
@@ -317,6 +360,8 @@ def after_write(endpoint, label=None, result=None, refused=False):
         return False, "%s changes nothing an undo step would hold" % endpoint
     if file_only(endpoint):
         return False, "%s writes a file and changes nothing in the scene" % endpoint
+    if _this_reads(endpoint):
+        return False, "%s only read here, and changed nothing an undo step would hold" % endpoint
     if endpoint in RESETS_STACK:
         if result is not None:
             reset()
@@ -373,7 +418,7 @@ def changes_scene(endpoint, params=None):
     """Whether a call to endpoint can change the scene, as after_write counts it: not a read, an undo op, a file-only op
     or an extension's read."""
     return not (endpoint in READ_ONLY_OPS or endpoint in UNDO_OPS or file_only(endpoint, params)
-                or _extension_read(endpoint) or endpoint == "save_file")
+                or _extension_read(endpoint) or endpoint == "save_file" or reads_only(endpoint, params))
 
 
 def reset(*_args):
@@ -484,12 +529,18 @@ def op_undo(params):
     params:
       steps (int)   how many, default 1, at most 64. Blender keeps preferences.edit.undo_steps (32 by default).
       toCall (int)  instead of steps: undo back to just before that call (call_log's seq) - its step and every newer one.
+      dryRun (bool) default false. true undoes nothing and lists the steps this call would take back, newest first.
+
+    A CALL THAT ONLY READ HAS NO STEP, so a measurement after an edit is not what steps 1 takes back: the read ops, and
+    since 2026-12-25 a run_python whose code is known to write nothing (readonly_code.py; anything unsure keeps its step).
 
     Stops at the first step this bridge recorded, and says why whenever it stops short. Reports the steps undone by
     name, what the scene gained and lost (objectsAdded / objectsRemoved / datablockCountsChanged), and how many steps
     are left each way.
     """
-    reject_unknown(params, {"steps", "toCall"}, "undo")
+    reject_unknown(params, {"steps", "toCall", "dryRun"}, "undo")
+    dry = take_bool(params, "dryRun", default=False)
+    params = {k: v for k, v in params.items() if k != "dryRun"}
     if "toCall" in params:
         if "steps" in params:
             raise MifOpError("pass steps or toCall, not both. NOTHING was changed.")
@@ -497,10 +548,31 @@ def op_undo(params):
         plan = plan_to_call(seq)
         if not plan["possible"]:
             raise MifOpError("cannot undo to call %d: %s. NOTHING was changed." % (seq, plan["why"]))
+        if dry:
+            return dict(_would_undo(plan["steps"]), toCall=seq)
         out = _move({"steps": plan["steps"]}, True, "undo")
         out["toCall"] = seq
         return out
+    if dry:
+        steps = take_int(params, "steps", default=1)
+        if steps < 1 or steps > 64:
+            raise MifOpError("steps must be 1 to 64, got %d. NOTHING was changed." % steps)
+        return _would_undo(steps)
     return _move(params, True, "undo")
+
+
+def _would_undo(steps):
+    """undo {dryRun: true}: the bridge's own steps it would take back, newest first, each with the call that made it."""
+    cur, j, owners = _STATE["cursor"], _STATE["journal"], _STATE["owners"]
+    low = max(1, cur - steps) if j else 0
+    rows = [{"step": j[i].replace("MifBlender: ", "", 1), "call": owners[i] if i < len(owners) else None}
+            for i in range(cur - 1, low - 1, -1)] if j else []
+    ui = bool(getattr(bpy.context, "window_manager", None) and bpy.context.window_manager.windows
+              and not bpy.app.background)
+    return {"dryRun": True, "changed": False, "wouldUndo": rows, "steps": len(rows), "askedSteps": steps,
+            "undoAvailable": max(0, cur - 1),
+            "note": "nothing was undone." + (" An edit made by hand in the window since is a step too, not listed here, "
+                                             "and undo takes it back first." if ui else "")}
 
 
 def op_redo(params):

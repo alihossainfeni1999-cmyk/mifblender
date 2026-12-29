@@ -35,7 +35,7 @@ Before you use a pack's tools for the first time, read that pack's traps in `TRA
 
 Call any of them with `mif_call('<tool>', {...})`, or find more with `find_tools('<words>')`. No pack needs enabling first: `mif_enable_pack` only adds a pack's tools to your own list, which rewrites the cached prompt on the next request.
 
-### Blender: Modelling & Mesh (`blender_modeling`, 37 tools)
+### Blender: Modelling & Mesh (`blender_modeling`, 36 tools)
 
 - `bl_add_modifier`: Add a modifier to a Blender object's stack
 - `bl_apply_modifier`: Bake a modifier into a Blender mesh's data
@@ -64,7 +64,6 @@ Call any of them with `mif_call('<tool>', {...})`, or find more with `find_tools
 - `bl_list_modifiers`: The modifier stack on a Blender object
 - `bl_mesh_distance`: How far one Blender mesh stands from another
 - `bl_mesh_stats`: Vertex/edge/face/triangle counts and a world bounding box for a Blender mesh ...
-- `bl_remove_mesh_attributes`: Take attributes off a Blender mesh
 - `bl_remove_modifier`: Remove a modifier from a Blender object's stack
 - `bl_separate_mesh`: Split a Blender mesh into separate objects
 - `bl_set_curve`: Write Blender curve data settings
@@ -118,7 +117,7 @@ Call any of them with `mif_call('<tool>', {...})`, or find more with `find_tools
 - `bl_uv_stitch`: Stitch two Blender UV islands along their shared edges
 - `bl_vertex_info`: A Blender mesh's vertex positions, with one group's weights or a color attribute
 
-### Blender: Nodes (Geometry, Shader, Compositor) (`blender_nodes`, 33 tools)
+### Blender: Nodes (Geometry, Shader, Compositor) (`blender_nodes`, 35 tools)
 
 - `bl_add_group_interface`: Expose a value as a group input or output
 - `bl_add_group_node`: Add a node to a Blender node group
@@ -136,6 +135,7 @@ Call any of them with `mif_call('<tool>', {...})`, or find more with `find_tools
 - `bl_compositor_recipe`: Put a named chain
 - `bl_create_node_group`: Create a Blender node group
 - `bl_create_point_cloud`: Create a Blender POINTCLOUD object
+- `bl_create_texture`: Create a legacy Blender TEXTURE datablock
 - `bl_group_nodes`: Wrap existing Blender nodes in a labelled frame
 - `bl_inspect_node_output`: Evaluate a Blender object's Geometry Nodes tree AT ONE NODE
 - `bl_link_group_nodes`: Wire one node's output into another's input inside a Blender node group
@@ -153,6 +153,7 @@ Call any of them with `mif_call('<tool>', {...})`, or find more with `find_tools
 - `bl_set_node_property`: Change a Blender node that ALREADY EXISTS
 - `bl_spin_mesh`: Spin chosen edges, faces or vertices of an existing Blender mesh about an axis
 - `bl_spray_text_art`: Text in a font -> a spray-paint colour texture and a reveal map
+- `bl_wood_material`: A Blender wood material that holds up close
 
 ### Blender: Sculpting (`blender_sculpt`, 34 tools)
 
@@ -203,11 +204,12 @@ Call any of them with `mif_call('<tool>', {...})`, or find more with `find_tools
 - `bl_print_split`: Cut a Blender mesh larger than a printer's build volume into parts that fit ...
 - `bl_print_wall_thickness`: Find a Blender mesh's walls thinner than a nozzle or resin threshold
 
-### Blender: Mesh Operations (`blender_mesh_ops`, 15 tools)
+### Blender: Mesh Operations (`blender_mesh_ops`, 18 tools)
 
 - `bl_beautify_faces`: Beautify a Blender mesh's triangles
 - `bl_bevel_vertices`: Bevel Blender mesh vertices
 - `bl_collision_cap`: Build one closed collision solid under a walkable Blender surface
+- `bl_fasteners`: Rivets, bolts or beads set evenly along a ring, a line or an edge loop of a ...
 - `bl_hard_surface_detail`: Hard-surface detail on a Blender mesh in one call
 - `bl_island_ids_attribute`: Write each connected piece of a Blender mesh's number into an integer face or ...
 - `bl_loft_strip_on_surface`: Loft a quad strip along a region of a reference mesh in Blender
@@ -217,6 +219,8 @@ Call any of them with `mif_call('<tool>', {...})`, or find more with `find_tools
 - `bl_modifier_cost`: Measure a Blender mesh object's modifier stack one modifier at a time, on a copy
 - `bl_poke_faces`: Poke Blender mesh faces
 - `bl_randomize_vertices`: Randomize Blender mesh vertices
+- `bl_remove_mesh_attributes`: Take attributes off a Blender mesh
+- `bl_retopo_redirect`: Reduce edge loops on one side of a Blender quad mesh, all in quads
 - `bl_retopo_regions`: One quad retopology of a closed Blender mesh whose material borders land on the ...
 - `bl_rotate_edges`: Rotate Blender mesh edges
 - `bl_slide_vertices`: Slide Blender mesh vertices along their own edges by a share of each edge's ...
@@ -246,10 +250,11 @@ Call any of them with `mif_call('<tool>', {...})`, or find more with `find_tools
 - `bl_set_texture_space`: Set or freeze the texture space of a Blender mesh, curve, text or metaball
 - `bl_snap_vertices_to_grid`: Round a Blender mesh's vertices to a grid step per axis, in local or world space
 
-### Blender: Scene Tools & Audits (`blender_scene_tools`, 23 tools)
+### Blender: Scene Tools & Audits (`blender_scene_tools`, 24 tools)
 
 - `bl_apply_visual_transform`: Write where Blender's constraints and parent put objects or pose bones into ...
 - `bl_audit_placement`: Sweep a whole Blender scene for objects that leave the room, float, sink into ...
+- `bl_building_rules_check`: Measure a Blender interior's doors, stairs, handrails, guards, ramps and ...
 - `bl_link_collection`: Link an existing Blender collection under another collection or a scene's root ...
 - `bl_map_review_marks`: Say which Blender objects, materials and vertex groups a reviewer's coloured ...
 - `bl_mirror_object`: Mirror Blender objects across a world plane, in place

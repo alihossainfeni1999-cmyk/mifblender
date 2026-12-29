@@ -52,7 +52,8 @@ _CHANGED = "NOTHING was changed."
 LIST_EXR_LAYERS_PARAMS = ("file", "image", "listLimit")
 SET_FAKE_USER_PARAMS = ("kind", "names", "match", "fakeUser")
 TEXT_BLOCK_PARAMS = ("action", "name", "text", "mode", "newName", "maxChars")
-PALETTE_EDIT_PARAMS = ("action", "palette", "colors", "indices", "image", "count", "levels")
+PALETTE_EDIT_PARAMS = ("action", "palette", "colors", "indices", "image", "count", "levels", "valuesAre", "paintMode",
+                       "brushColor")
 POSE_JSON_PARAMS = ("action", "object", "name", "file", "bones", "namePrefix", "all", "flipped", "nameRule", "overwrite")
 ACTION_JSON_PARAMS = ("action", "object", "file", "newAction", "overwrite")
 LAYOUT_JSON_PARAMS = ("action", "objects", "collection", "prefix", "file", "into", "skipMissing", "overwrite",
@@ -524,7 +525,11 @@ def op_text_block(params):
 
 
 # =========================================================================================================== palette_edit
-_PAL_ACTIONS = ("LIST", "CREATE", "SET", "ADD", "REMOVE", "FROM_IMAGE")
+_PAL_ACTIONS = ("LIST", "CREATE", "SET", "ADD", "REMOVE", "FROM_IMAGE", "USE")
+# HOW THE CALLER'S NUMBERS ARE WRITTEN (found 2026-12-06: colours are scene linear from 5.0, and a cream given as the sRGB
+# numbers of an image program painted greyish white).
+_PAL_VALUES = ("PALETTE", "SRGB", "SRGB_255")
+_PAL_PAINT = {"TEXTURE": "image_paint", "VERTEX": "vertex_paint"}
 
 
 def _palette_space():
@@ -537,21 +542,80 @@ def _pal_row(pal):
             "count": len(pal.colors), "users": int(pal.users), "fakeUser": bool(pal.use_fake_user)}
 
 
-def _colors(params, tail):
+def _pal_values(params, tail):
+    mode = str(take(params, "valuesAre", default="PALETTE", kind=str)).strip().upper()
+    if mode not in _PAL_VALUES:
+        raise MifOpError("valuesAre is one of %s, got %r. %s" % (", ".join(_PAL_VALUES), params.get("valuesAre"), tail))
+    return mode
+
+
+def _pal_color(c, label, values, tail):
+    """One [r, g, b] as the caller wrote it (valuesAre) in the space this Blender's palettes and brushes keep."""
+    top = 255.0 if values == "SRGB_255" else 1.0
+    if not isinstance(c, (list, tuple)) or len(c) not in (3, 4):
+        raise MifOpError("%s is [r, g, b], got %r. %s" % (label, c, tail))
+    v = [finite_float(x, label) for x in c[:3]]
+    if any(x < 0 or x > top for x in v):
+        raise MifOpError("%s has a value outside 0-%d: %r (valuesAre %s%s). %s"
+                         % (label, top, c, values, "; 0-255 numbers are valuesAre SRGB_255" if top == 1.0 else "", tail))
+    v = [x / top for x in v]
+    if values != "PALETTE" and not _palette_space().startswith("sRGB"):
+        v = [_srgb_to_lin(x) for x in v]
+    return v
+
+
+def _pal_paint_plan(params, values, tail):
+    """The paint mode's settings and the brush colour asked for, checked before anything is written."""
+    want = params.get("brushColor")
+    mode = str(take(params, "paintMode", default="TEXTURE", kind=str)).strip().upper()
+    if mode not in _PAL_PAINT:
+        raise MifOpError("paintMode is one of %s, got %r. %s" % (", ".join(_PAL_PAINT), params.get("paintMode"), tail))
+    paint = getattr(bpy.context.scene.tool_settings, _PAL_PAINT[mode], None)
+    if paint is None:
+        raise MifOpError("this scene has no %s paint settings yet - enter that paint mode once (set_mode). %s"
+                         % (mode.lower(), tail))
+    if want is not None and (isinstance(want, bool) or not isinstance(want, int)):
+        want = _pal_color(want, "brushColor", values, tail)
+    return {"mode": mode, "paint": paint, "want": want}
+
+
+def _pal_paint_apply(plan, pal):
+    """Make `pal` the paint mode's palette and set the colour its brushes paint with, both read back."""
+    paint, want = plan["paint"], plan["want"]
+    paint.palette = pal
+    out = {"mode": plan["mode"], "palette": paint.palette.name if paint.palette is not None else None}
+    if want is None:
+        return out
+    if isinstance(want, int):
+        out["fromIndex"] = want
+        want = list(pal.colors[want].color)
+    # WHERE THE COLOUR LIVES: on the paint mode from 5.0, on the tool settings before; the brush's own colour is what
+    # paints when the unified colour is off, so it is written then.
+    ups = getattr(paint, "unified_paint_settings", None)
+    where = "%s.unified_paint_settings" % _PAL_PAINT[plan["mode"]] if ups is not None else "tool_settings.unified_paint_settings"
+    if ups is None:
+        ups = bpy.context.scene.tool_settings.unified_paint_settings
+    ups.color = want
+    brush = paint.brush
+    if brush is not None and not ups.use_unified_color and getattr(brush, "library", None) is None:
+        brush.color = want
+    used = ups if ups.use_unified_color or brush is None else brush
+    got = list(used.color)
+    lin = not _palette_space().startswith("sRGB")
+    out.update(brushColor=[_r(c, 4) for c in got],
+               brushColorSRGB255=[int(round(255 * (_lin_to_srgb(c) if lin else c))) for c in got],
+               writtenTo=where if used is ups else "brush '%s'" % brush.name, unifiedColor=bool(ups.use_unified_color),
+               brush=brush.name if brush is not None else None, matches=all(abs(a - b) < 1e-4 for a, b in zip(got, want)))
+    return out
+
+
+def _colors(params, tail, values="PALETTE"):
     raw = params.get("colors")
     if not isinstance(raw, list) or not raw:
         raise MifOpError("colors is a non-empty list of [r, g, b] (0-1). %s" % tail)
     if len(raw) > 1024:
         raise MifOpError("colors holds at most 1024 entries. %s" % tail)
-    out = []
-    for i, c in enumerate(raw):
-        if not isinstance(c, list) or len(c) not in (3, 4):
-            raise MifOpError("colors[%d] is [r, g, b], got %r. %s" % (i, c, tail))
-        v = [finite_float(x, "colors[%d]" % i) for x in c[:3]]
-        if any(x < 0 or x > 1 for x in v):
-            raise MifOpError("colors[%d] has a value outside 0-1: %r. %s" % (i, c, tail))
-        out.append(v)
-    return out
+    return [_pal_color(c, "colors[%d]" % i, values, tail) for i, c in enumerate(raw)]
 
 
 def _lin_to_srgb(x):
@@ -611,20 +675,31 @@ def op_palette_edit(params):
     one FROM_IMAGE with an image's commonest colours - each change read back, in the palette's own colour space.
 
     params:
-      action (str)      LIST (default) | CREATE | SET | ADD | REMOVE | FROM_IMAGE
+      action (str)      LIST (default) | CREATE | SET | ADD | REMOVE | FROM_IMAGE | USE (only paintMode / brushColor)
       palette (str)     the palette (CREATE: its name; FROM_IMAGE: made when missing)
       colors [[r,g,b]]  CREATE (optional), SET, ADD: 0-1 values in the palette's own space
       indices [int]     REMOVE: the colours taken out
       image (str)       FROM_IMAGE: the image read
       count (int)       FROM_IMAGE: colours kept (default 8, 1-64)
       levels (int)      FROM_IMAGE: buckets per channel the pixels are sorted into (default 8, 2-32, a design choice)
+      valuesAre (str)   how colors and brushColor are written: PALETTE (default, 0-1 in the palette's own space, colorSpace
+                        in the reply), SRGB (0-1 as an image program shows them) or SRGB_255 - converted where Blender keeps
+                        them scene linear (5.0+)
+      paintMode (str)   TEXTURE | VERTEX: make this palette the one that paint mode shows
+      brushColor        an index into the palette, or [r, g, b]: the colour the brushes of paintMode (default TEXTURE)
+                        paint with. The reply's paint row reads both back, and says where the colour is kept
     """
+    if params.get("paintMode") is not None or params.get("brushColor") is not None:
+        return _palette_and_paint(params)
     reject_unknown(params, PALETTE_EDIT_PARAMS, "palette_edit", notes={
         "delete": "a palette no brush uses goes with purge_orphans (only: ['palettes:<name>']) or set_fake_user false",
         "hex": "colors are [r, g, b] 0-1 in the palette's own space",
     })
     tail = _CHANGED
     action = _action(params, _PAL_ACTIONS, "LIST", tail)
+    if action == "USE":
+        raise MifOpError("USE needs paintMode and / or brushColor. %s" % tail)
+    values = _pal_values(params, tail)
     space = _palette_space()
     owners = {"colors": ("CREATE", "SET", "ADD"), "indices": ("REMOVE",), "image": ("FROM_IMAGE",),
               "count": ("FROM_IMAGE",), "levels": ("FROM_IMAGE",)}
@@ -649,7 +724,7 @@ def op_palette_edit(params):
     if action == "CREATE":
         if pal is not None:
             raise MifOpError("a palette named '%s' exists - SET or ADD change it. %s" % (name, tail))
-        cols = _colors(params, tail) if params.get("colors") is not None else []
+        cols = _colors(params, tail, values) if params.get("colors") is not None else []
         pal = bpy.data.palettes.new(name)
         for c in cols:
             pal.colors.new().color = c
@@ -704,7 +779,7 @@ def op_palette_edit(params):
         for c in doomed:
             pal.colors.remove(c)
         return {"action": "REMOVE", **_pal_row(pal), "removed": len(idx), "countBefore": before, "colorSpace": space}
-    cols = _colors(params, tail)
+    cols = _colors(params, tail, values)
     if action == "SET":
         pal.colors.clear()
     for c in cols:
@@ -714,6 +789,46 @@ def op_palette_edit(params):
     return {"action": action, **row, "countBefore": before, "written": len(cols),
             "matches": all(abs(a - b) < 1e-4 for got, want in zip(tailcols, cols) for a, b in zip(got, want)),
             "colorSpace": space}
+
+def _palette_and_paint(params):
+    tail = _CHANGED
+    reject_unknown(params, PALETTE_EDIT_PARAMS, "palette_edit")
+    action = _action(params, _PAL_ACTIONS, "USE", tail)
+    if action == "LIST":
+        raise MifOpError("LIST reads - paintMode and brushColor go with the actions that write, or USE. %s" % tail)
+    plan = _pal_paint_plan(params, _pal_values(params, tail), tail)
+    want = plan["want"]
+    if isinstance(want, int):
+        # the size the palette will have, known before it is written (FROM_IMAGE: at most this many)
+        held = bpy.data.palettes.get(str(params.get("palette")))
+        n = len(held.colors) if held is not None else 0
+        sent = len(params["colors"]) if isinstance(params.get("colors"), list) else 0
+        gone = len(params["indices"]) if isinstance(params.get("indices"), list) else 0
+        asked = params.get("count") if isinstance(params.get("count"), int) else 8
+        size = {"USE": n, "CREATE": sent, "SET": sent, "ADD": n + sent, "FROM_IMAGE": asked, "REMOVE": n - gone}[action]
+        if not 0 <= want < size:
+            raise MifOpError("brushColor %d is not a colour of the palette (%s). %s"
+                             % (want, "0-%d" % (size - 1) if size > 0 else "it has none", tail))
+    if action == "USE":
+        name = take(params, "palette", required=True, kind=str)
+        extra = sorted(k for k in params if params[k] is not None and k not in
+                       ("action", "palette", "valuesAre", "paintMode", "brushColor"))
+        if extra:
+            raise MifOpError("USE takes palette, valuesAre, paintMode and brushColor, not %s. %s" % (", ".join(extra), tail))
+        pal = bpy.data.palettes.get(name)
+        if pal is None:
+            raise MifOpError("no palette named '%s'. %s" % (name, tail))
+        out = {"action": "USE", **_pal_row(pal), "colorSpace": _palette_space()}
+    else:
+        out = op_palette_edit({k: v for k, v in params.items() if k not in ("paintMode", "brushColor")})
+        pal = bpy.data.palettes.get(out["name"])
+    short = isinstance(want, int) and want >= len(pal.colors)      # an image with fewer colours than asked
+    if short:
+        plan["want"] = None
+    out["paint"] = _pal_paint_apply(plan, pal)
+    if short:
+        out["paint"]["note"] = "the palette came out with %d colour(s), so brushColor %d was not set" % (len(pal.colors), want)
+    return out
 
 
 # ============================================================================================================== pose_json

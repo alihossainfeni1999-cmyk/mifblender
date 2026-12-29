@@ -7,6 +7,7 @@ endpoint and keys to tools/houdini-addon/python/mifhoudini/endpoints.json, the o
 """
 import os
 import time
+from typing import Literal
 
 from mif_houdini import backend
 from mif_houdini.backend import _houdini
@@ -58,6 +59,21 @@ def hou_scene_info() -> dict:
     return _houdini("scene_info")
 
 
+def hou_undo_history() -> dict:
+    "Read Houdini's undo and redo history. undoLabels and redoLabels list the next group first. Available in read mode."
+    return _houdini("undo_history")
+
+
+def hou_undo(allowNonBridge: bool = None) -> dict:
+    "Undo one Houdini bridge group. Returns its label and both stacks afterwards. Check hou_undo_history first. Scratch mode accepts only scratch edits."
+    return _houdini("undo", allowNonBridge=allowNonBridge)
+
+
+def hou_redo(allowNonBridge: bool = None) -> dict:
+    "Redo one Houdini bridge group. Returns its label and both stacks afterwards. Check hou_undo_history first. Scratch mode accepts only scratch edits."
+    return _houdini("redo", allowNonBridge=allowNonBridge)
+
+
 def hou_node_tree(root: str = None, depth: int = None, limit: int = None) -> dict:
     "A Houdini network's children, depth first: path, type, category, display/render/bypass flags, error and warning counts. root defaults to /obj, depth to 2 (levels below root; 0 returns the root alone)."
     return _houdini("node_tree", root=root, depth=depth, limit=limit)
@@ -69,8 +85,14 @@ def hou_node_get(node: str, parms: list = None, allParms: bool = None) -> dict:
 
 
 def hou_node_type_describe(category: str, node_type: str) -> dict:
-    "A Houdini node type's parameter templates (name, label, type, size, default, menu items, folder), input count range, and whether it is a digital asset. Ask this before naming a parameter; never guess one. category is Sop, Object, Lop, Dop, Top, Cop2, Driver, Vop or Chop."
-    return _houdini("node_type_describe", category=category, **{"type": node_type})
+    ("Read a Houdini node type's parameter templates, input count range and digital asset status. "
+     "Without a running Houdini this can answer from a versioned catalogue. "
+     "Ask before naming a parameter. Templates include name, label, type, size, default, menu items and folder. "
+     "Categories include Sop, Object, Lop, Dop, Top, Cop2, Driver, Vop and Chop.")
+    reply = _houdini("node_type_describe", category=category, **{"type": node_type})
+    if reply.get("editorState") == "noInstance":
+        return backend.catalog_describe(category, node_type, reply)
+    return reply
 
 
 def hou_node_types_list(category: str, filter: str = None, limit: int = None) -> dict:  # noqa: A002 - the endpoint's name
@@ -128,7 +150,14 @@ def hou_node_disconnect(node: str, input: int = None) -> dict:  # noqa: A002
 
 
 def hou_parm_set(node: str, values: dict) -> dict:
-    "Set parameters on a Houdini node as one undo group, each converted by its parameter template and read back: a number, a string, a bool for a toggle, a list for a tuple (t, r, s, a colour), a menu token, or {expression, language} with language hscript or python. An unknown parameter or a wrong shape refuses the whole call with nothing changed. Below full mode code is refused (code-runs): a python expression, an hscript expression or backtick string calling system, run, unix or python*, and a script parameter (a non-VEX script editor, or a ROP's pre/post render script)."
+    ("Set Houdini parameters in one undo group and read them back. "
+     "Animate with keyframe rows {keys: [{frame, value}]} or set a ramp with {ramp: {basis, keys, values}}. "
+     "Use {value: x, replace: true} to clear animation and set a constant. "
+     "Other values are numbers, strings, bools for toggles, lists for tuples, menu tokens or "
+     "{expression, language} with language hscript or python. "
+     "An unknown parameter or a wrong shape refuses the whole call with nothing changed. "
+     "Below full mode the code gate refuses Python expressions, HScript expressions or backtick strings calling "
+     "system, run, unix or python*, and script parameters including non-VEX script editors and ROP render scripts.")
     return _houdini("parm_set", node=node, values=values)
 
 
@@ -143,14 +172,26 @@ def hou_wrangle_set(node: str, snippet: str, runOver: str = None) -> dict:
     return _houdini("wrangle_set", node=node, snippet=snippet, runOver=runOver)
 
 
-def hou_export_geometry(node: str, file: str, overwrite: bool = None, frame: float = None) -> dict:
-    "Write a Houdini SOP's cooked geometry to a file, the format from the extension: .bgeo.sc, .bgeo, .obj, .ply, .fbx, .gltf, .glb, .abc, .usd, .usda, .usdc. The file is read back (size, and point count where Houdini loads it). In scratch mode the file must be under the scratch folder; a bare name goes there. frame cooks and writes that frame, then puts Houdini back on the frame it was on."
-    return _houdini("export_geometry", node=node, file=file, overwrite=overwrite, frame=frame, _timeout=EXPORT_TIMEOUT)
+def hou_export_geometry(node: str, file: str, overwrite: bool = None, frame: float = None, frame_start: float = None,
+                        frame_end: float = None, frame_step: float = None) -> dict:
+    "Write a Houdini SOP's cooked geometry to a file, the format from the extension: .bgeo.sc, .bgeo, .obj, .ply, .fbx, .gltf, .glb, .abc, .usd, .usda, .usdc. The file is read back (size, and point count where Houdini loads it). In scratch mode the file must be under the scratch folder; a bare name goes there. frame cooks and writes that frame, then puts Houdini back on the frame it was on. frame_start and frame_end (frame_step, default 1) write a range into .abc or .usd, .usda, .usdc - a simulation - and answer the source's bounds at its first, middle and last frame."
+    return _houdini("export_geometry", node=node, file=file, overwrite=overwrite, frame=frame, frameStart=frame_start,
+                    frameEnd=frame_end, frameStep=frame_step, _timeout=EXPORT_TIMEOUT)
 
 
 def hou_import_file(file: str, name: str = None) -> dict:
-    "Read a geometry file (.bgeo, .bgeo.sc, .obj, .ply, .abc, .gltf, .glb, .fbx) into a new Geometry object under /obj/_mif in Houdini (an Alembic SOP for .abc, a glTF SOP for .gltf and .glb, a File SOP for the rest, importFBX for .fbx), and read it back: the reply's geometry is what hou_geometry_info returns, summed over the meshes for an .fbx."
+    "Import a geometry file under /obj/_mif in Houdini and read back its point count and bounds. Uses a File SOP for .bgeo, .bgeo.sc, .obj and .ply; an Alembic SOP for .abc; a glTF SOP for .gltf and .glb; a USD Import SOP for .usd, .usda, .usdc and supported .usdz files; importFBX for .fbx. The geometry summary combines all FBX meshes."
     return _houdini("import_file", file=file, name=name, _timeout=EXPORT_TIMEOUT)
+
+
+def hou_hip_open(file: str, discard: bool = None) -> dict:
+    "Open a Houdini scene in full mode. Replaces the whole scene, so save unsaved changes first or explicitly discard them. Returns the loaded path, node count below /obj and any load warning."
+    return _houdini("hip_open", file=file, discard=discard, _timeout=EXPORT_TIMEOUT)
+
+
+def hou_hip_new(discard: bool = None) -> dict:
+    "Start an empty Houdini scene in full mode. Replaces the whole scene, so save unsaved changes first or explicitly discard them. Returns the new path and node count below /obj."
+    return _houdini("hip_new", discard=discard, _timeout=EXPORT_TIMEOUT)
 
 
 def hou_hip_save(file: str = None) -> dict:
@@ -239,9 +280,63 @@ def mif_send_to_houdini(objects: list, name: str = None) -> dict:
     return out
 
 
+def _send_simulation(node, name, path, frames):
+    """A frame range out as Alembic or USD, into Blender with import_scene, and the box of what arrived held against
+    Houdini's at the first, middle and last frame: one frame right proves the axes, three prove the time."""
+    step = frames[2] if len(frames) == 3 else 1
+    exp = hou_export_geometry(node, path, frame_start=frames[0], frame_end=frames[1], frame_step=step)
+    steps = ["hou_export_geometry"]
+    if not exp.get("ok"):
+        return {"ok": False, "step": "hou_export_geometry", "error": exp.get("error"), "exportReply": exp, "completed": steps}
+    mpu = float(exp.get("metresPerUnit") or 1.0)
+    out = {"ok": True, "file": path, "completed": steps, "frames": exp.get("frames"), "fps": exp.get("fps"),
+           "metresPerUnit": mpu, "licence": exp.get("licence")}
+    rows = [r for r in exp.get("sourceAtFrames") or [] if (r.get("bounds") or {}).get("size")]
+    if not rows:
+        return dict(out, ok=False, step="hou_export_geometry", error="the SOP has no bounds at those frames to check against",
+                    leftBehind=path)
+    imp = BLENDER("import_scene", file=path)
+    steps.append("bl_import_scene")
+    if not imp.get("ok", True) or imp.get("error"):
+        return dict(out, ok=False, step="bl_import_scene", error=imp.get("error"), leftBehind=path)
+    if imp.get("sceneFrameRange"):
+        out["sceneFrameRange"] = imp["sceneFrameRange"]         # the importer set the scene's range to the file's
+    made, marks = imp.get("created") or [], [int(r["frame"]) for r in rows]
+    per = {}
+    for obj in made:
+        ev = BLENDER("evaluate_at_frame", object=obj, frames=marks, bounds=True)
+        if ev.get("ok", True) and not ev.get("error"):          # an empty has no bounds and is refused: not geometry
+            per[obj] = ev.get("samples") or []
+    steps.append("bl_evaluate_at_frame")
+    out["blenderObjects"] = sorted(per)
+    if not per:
+        return dict(out, ok=False, step="bl_evaluate_at_frame", error="the import made no geometry", created=made)
+    checks = []
+    for i, r in enumerate(rows):
+        boxes = [s[i]["bounds"] for s in per.values() if len(s) > i and s[i].get("bounds")]
+        got = [max(b["max"][k] for b in boxes) - min(b["min"][k] for b in boxes) for k in range(3)] if boxes else None
+        want = [float(v) * mpu for v in _swap_up(r["bounds"]["size"])]
+        ok, ratios = _size_check(want, got) if got else (False, None)
+        checks.append({"frame": marks[i], "expected": want, "measured": got, "sizeMatches": ok, "ratios": ratios})
+    out["checks"] = checks
+    out["changesOverTime"] = any(c["expected"] != checks[0]["expected"] for c in checks)
+    wrong = [c for c in checks if not c["sizeMatches"]]
+    if wrong:
+        out["ok"] = False
+        out["error"] = ("imported, and at frame %s Blender's size %s is not Houdini's %s turned Z up: %s"
+                        % (wrong[0]["frame"], wrong[0]["measured"], wrong[0]["expected"],
+                           "the axis or unit reading is wrong" if checks[0] in wrong else
+                           "the first frame is right, so the time is off - the file holds seconds, so Blender's fps must be Houdini's %s "
+                           "(bl_set_frame_range fps)" % exp.get("fps")))
+    elif not out["changesOverTime"]:
+        out["note"] = "the box is the same at every checked frame, so this check could not see the motion"
+    return out
+
+
 def mif_send_from_houdini(node: str, target: str, name: str = None, destination: str = None,
-                          save: bool = None) -> dict:
-    "Houdini to Blender or Unreal in one call: a SOP's cooked geometry written by Houdini (glTF for blender, FBX for unreal) into its scratch folder, imported (Blender beside the scene, not cleared; Unreal as a static mesh under destination, /Game/...), and checked: the imported size against Houdini's bounds, Y up turned Z up, Unreal in centimetres. Refused in read mode before anything cooks. The programs must share a disk."
+                          save: bool = None, frames: list[float] = None,
+                          format: Literal["abc", "usd"] = None) -> dict:
+    "Houdini to Blender or Unreal in one call: a SOP's cooked geometry written by Houdini (glTF for blender, FBX for unreal) into its scratch folder, imported (Blender beside the scene, not cleared; Unreal as a static mesh under destination, /Game/...), and checked: the imported size against Houdini's bounds, Y up turned Z up, Unreal in centimetres. frames [start, end] or [start, end, step] sends a simulation to Blender as Alembic (format usd for USD), checked at its first, middle and last frame. Refused in read mode before anything cooks. The programs must share a disk."
     tail = "NOTHING was written."
     if target not in ("blender", "unreal"):
         return {"ok": False, "error": "target is blender or unreal, got %r. %s" % (target, tail)}
@@ -254,6 +349,19 @@ def mif_send_from_houdini(node: str, target: str, name: str = None, destination:
                                       % (name, tail)}
     if target == "unreal" and not (isinstance(destination, str) and destination.startswith("/")):
         return {"ok": False, "error": "destination is an Unreal content folder such as /Game/Houdini. %s" % tail}
+    if format is not None and frames is None:
+        return {"ok": False, "error": "format goes with frames; one frame is sent as glTF or FBX. %s" % tail}
+    if frames is not None:
+        if target != "blender":
+            return {"ok": False, "error": "frames sends a simulation to blender; an Unreal import of one is not built. %s"
+                                          % tail}
+        if not isinstance(frames, (list, tuple)) or len(frames) not in (2, 3) or any(
+                isinstance(f, bool) or not isinstance(f, (int, float)) for f in frames) or frames[1] <= frames[0]:
+            return {"ok": False, "error": "frames is [start, end] or [start, end, step], end after start, got %r. %s"
+                                          % (frames, tail)}
+        if any(f != int(f) for f in frames) or (len(frames) == 3 and frames[2] < 1):
+            return {"ok": False, "error": "frames are whole numbers, step 1 or more: Blender is read back at whole "
+                                          "frames. %s" % tail}
     st = backend.state_of()
     if not st.get("ok"):
         return dict(st, step="hou_status")
@@ -263,6 +371,8 @@ def mif_send_from_houdini(node: str, target: str, name: str = None, destination:
     folder = st.get("scratchFolder")
     if not folder:
         return {"ok": False, "step": "hou_status", "error": "Houdini named no scratch folder. %s" % tail}
+    if frames is not None:
+        return _send_simulation(node, name, os.path.join(folder, name, name + "." + (format or "abc")), frames)
     ext = ".glb" if target == "blender" else ".fbx"
     path = os.path.join(folder, name, name + ext)
     exp = hou_export_geometry(node, path)
@@ -348,11 +458,23 @@ PACK = {
     "tools": sorted(TOOLS),
     "rules": [
         {"rule": "Ask hou_node_type_describe before naming a parameter, and hou_describe_endpoint before naming a "
-                 "parameter of a call; never guess one. A guessed parameter refuses the whole call with didYouMean.",
+                 "parameter of a call. Without a listener, describe can read the sole local catalogue or the exact "
+                 "MIF_HOUDINI_VERSION. Check source, houdini, counts and total on a catalogue answer.",
          "tools": ["hou_node_type_describe", "hou_describe_endpoint", "hou_parm_set", "hou_node_create"]},
-        {"rule": "ok on a write means Houdini was asked afterwards and holds the value. Each write is one undo group "
-                 "in Houdini's history, so one Ctrl+Z takes a whole call back.",
-         "tools": ["hou_parm_set", "hou_node_create", "hou_node_delete", "hou_node_connect", "hou_node_flags_set"]},
+        {"rule": "For animation send a keys object per component, for example "
+                 "hou_parm_set(node='/obj/_mif/g/box1', values={'tx': {'keys': [{'frame': 1, 'value': 0, "
+                 "'out': 'linear'}, {'frame': 24, 'value': 2}]}}). Each supplied frame replaces its whole key. "
+                 "Use {value: 2, replace: true} to clear the keys and set a constant. "
+                 "For a ramp send {ramp: {basis: ['Linear'], keys: [0, 1], values: [0, 1]}}. "
+                 "A Color ramp takes RGB triples. Read the stored rows with hou_node_get.",
+         "tools": ["hou_parm_set", "hou_node_get", "hou_node_type_describe"]},
+        {"rule": "A node edit makes one undo group. Read hou_undo_history before hou_undo or hou_redo. Each moves "
+                 "one group and reads both stacks back. Leave allowNonBridge off to protect other edits.",
+         "tools": ["hou_parm_set", "hou_node_create", "hou_node_delete", "hou_node_connect", "hou_node_flags_set",
+                   "hou_undo_history", "hou_undo", "hou_redo", "hou_import_file"]},
+        {"rule": "Opening or clearing a scene replaces everything and needs full mode. Check hou_scene_info first. "
+                 "Save unsaved work with hou_hip_save unless explicitly asked to discard it.",
+         "tools": ["hou_scene_info", "hou_hip_save", "hou_hip_open", "hou_hip_new"]},
         {"rule": "In scratch mode, the default, writes go under /obj/_mif and files under the scratch folder "
                  "hou_status names, and anything that runs code (a python node, a python or system() expression, a "
                  "render script) is refused (code-runs). A person raises the mode with the MifBridge shelf's Write "

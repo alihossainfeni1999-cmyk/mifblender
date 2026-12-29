@@ -9,7 +9,25 @@
 
 ## The table
 
-These are the Blender builds with a recorded test run. Nothing else is claimed.
+These are the Blender builds with a recorded test run. Nothing else is claimed. There are two tables, because the last two releases were tested on different systems.
+
+**Linux, MifBlender 1.5.8**
+
+| Blender build | Status | The record |
+|---|---|---|
+| 3.6.23 | Tested | 609 suites: 606 passed, 3 skipped, none failed |
+| 4.2.23 LTS | Tested | 609 suites: 606 passed, 3 skipped, none failed |
+| 5.0.1 | Tested | 609 suites: 606 passed, 3 skipped, none failed |
+| 5.2.1 LTS | Tested, one check red | 609 suites: 604 passed, 4 skipped, 1 failed |
+| 5.3.0 | Tested | 609 suites: 605 passed, 4 skipped, none failed |
+
+These records are from 26 December 2026, from a rented Ubuntu machine with a virtual screen and no graphics card, so EEVEE drew in software. As in the table below, the full set ran first. What it found was fixed, and the suites those fixes reach ran again on all five builds, so most results are from before the last fixes. Several suites ran out of time because the machine was busy or slow at drawing; they were run again, the longest with more time allowed, and the table counts the later run.
+
+The one failure on 5.2.1 is the smoke preset of the flipbook atlas: its last cell keeps 3.5 percent of smoke on the border, where the check allows 3. MifBlender 1.5.7 gives the same number on that machine, and the suite passes on Windows. If you make a smoke flipbook on Linux with 5.2.1, look at the edges of the last cell.
+
+On Windows, 1.5.8 had less: every operation was called once on six builds and its answers compared, the suites of the files that changed ran on 5.2.1, and the installed package was tried on 3.6.23 and 5.2.1. The last full run on Windows is the one for 1.5.7.
+
+**Windows, MifBlender 1.5.7**
 
 | Blender build | Status | The record |
 |---|---|---|
@@ -20,16 +38,16 @@ These are the Blender builds with a recorded test run. Nothing else is claimed.
 | 5.2.1 LTS | Tested | 582 suites: 580 passed, 2 skipped, none failed |
 | 5.3.0 | Tested | 582 suites: 580 passed, 2 skipped, none failed |
 
-The records are from 19 and 20 December 2026, on Windows, in two steps. First a full sweep ran the same 582 suites on each build at add-on commit 56dbe539f, 3,492 suite runs in all. Then what that sweep and the source checks found was fixed. Three of those fixes are in the add-on, the last at commit 50ba4f6f3, and the suites they reach ran again on the builds they concern. MifBlender 1.5.7 is that commit with its version number changed. The full set wasn't run again after the fixes, so most of the results in the table are from the first step. A few suites failed only because the PC was busy with other work, and passed when they were run again; the table counts the later run. Each row was counted by the suite's exit code. LTS marks Blender's long-term support releases; Blender reports the label as part of its version, and the builds above are written as Blender reported them.
+These records are from 19 and 20 December 2026, in two steps. First a full sweep ran the same 582 suites on each build at add-on commit 56dbe539f, 3,492 suite runs in all. Then what that sweep and the source checks found was fixed. Three of those fixes are in the add-on, the last at commit 50ba4f6f3, and the suites they reach ran again on the builds they concern. MifBlender 1.5.7 is that commit with its version number changed. The full set wasn't run again after the fixes, so most of the results in the table are from the first step. A few suites failed only because the PC was busy with other work, and passed when they were run again; the table counts the later run. Each row was counted by the suite's exit code. LTS marks Blender's long-term support releases; Blender reports the label as part of its version, and the builds above are written as Blender reported them.
 
-The same two suites skipped on every build, on purpose, and a skip isn't counted as a pass. One opens Blender windows on the desktop, so it runs only when a person asks for it, and a sweep never does. The other checks that Python is refused while the add-on's run-Python switch is off. The sweep runs with that switch on, because another suite needs it, so that check skips and says so rather than pass a security gate it didn't test.
+The same two suites skipped on every Windows build, on purpose, and a skip isn't counted as a pass. On Linux it was those two and two more: one that needs a 3D-printing program, and one that needs a Blender window. Of the two, one opens Blender windows on the desktop, so it runs only when a person asks for it, and a sweep never does. The other checks that Python is refused while the add-on's run-Python switch is off. The sweep runs with that switch on, because another suite needs it, so that check skips and says so rather than pass a security gate it didn't test.
 
 A rigid-body crash was first reported as a 5.3.0 issue: one long session running every MifBlender operation in turn crashed Blender on a frame change in 10 of 13 runs. It turned out to be Blender's own, reproduced in a plain script with no add-on, and it reaches every tested build. MifBlender's typed calls now hold it off; Chapter 11 has the details.
 
-What the table does **not** say:
+What the tables do **not** say:
 
 - **It isn't a range.** "3.6 to 5.3" would include builds nobody ran. A build between two rows, or a later patch of the same series, has no record. It may work. The record doesn't say.
-- **It isn't other platforms.** Only Windows has been tested by MifBridge's own suites, and the package says so. From MifBlender 1.5.1, macOS is supported through a community contribution. On a Mac with Apple silicon and Blender 5.3, two things have been checked: an authenticated ping with the install check passing, and the memory guard stopping a job past its limit. The full suites haven't run on a Mac, and no row in this table comes from one. On a Mac, the add-on's guard on a background job's memory reads the job's physical footprint, where Windows reads its private commit and Linux its resident size. Before 1.5.1 a Mac read zero for every job, so no memory ceiling held there.
+- **It isn't every platform.** MifBridge's own suites have run on Windows and, from MifBlender 1.5.8, on Linux with a virtual screen. A Linux desktop with a real graphics card hasn't been tested. From MifBlender 1.5.1, macOS is supported through a community contribution. On a Mac with Apple silicon and Blender 5.3, two things have been checked: an authenticated ping with the install check passing, and the memory guard stopping a job past its limit. The full suites haven't run on a Mac, and no row in this table comes from one. On a Mac, the add-on's guard on a background job's memory reads the job's physical footprint, where Windows reads its private commit and Linux its resident size. Before 1.5.1 a Mac read zero for every job, so no memory ceiling held there.
 - **No build is listed as merely "loads".** The records hold no build in that state today. If one is added later with only an install check behind it, it should be listed that way and not as tested.
 
 The add-on declares 3.6 as its minimum, which is the bottom of the tested set. For a while it declared 4.4 while every release was being tested on 3.6 and 4.2, so Blender's add-on list could tell a 3.6 user the add-on was written for a newer Blender. The release check now holds the declared minimum to the bottom of the tested set.
@@ -42,7 +60,7 @@ A table like that is only worth what's behind it, so here is how each part works
 
 **One fresh Blender per suite.** The test runner starts a new Blender, with no window and with factory settings, for each suite, and waits for a real answer from the add-on before it runs anything. It starts Blender with factory settings and loads the add-on from the source folder, so a run always tests the source as it stands.
 
-**Each result is stamped.** A result row records the version Blender itself reported, and the exact commit of the add-on it ran against. A row counts toward a release only when its stamp matches the add-on being released. Any change to the add-on's folder, even to a text file in it, makes every row stale until the run is repeated. That's deliberate. Versions 1.5.6 and 1.5.7 are exceptions made by the author: after the last fixes only the suites those fixes reach were repeated, as the note under the table says.
+**Each result is stamped.** A result row records the version Blender itself reported, and the exact commit of the add-on it ran against. A row counts toward a release only when its stamp matches the add-on being released. Any change to the add-on's folder, even to a text file in it, makes every row stale until the run is repeated. That's deliberate. Versions 1.5.6, 1.5.7 and 1.5.8 are exceptions made by the author: after the last fixes only the suites those fixes reach were repeated, as the notes under the tables say.
 
 **A pass has to mean something.** Chapter 3's rules were written from this test suite's own failures. Three examples from the Blender side: a check whose own timeout satisfied it, so four "passes" were the test giving up; a suite that chose its branch from one program's settings and then tested another program's; and a set of hand-off checks that were green on six engine versions with no Blender on the port at all.
 
@@ -160,6 +178,7 @@ Blender 5.3 is supported: the add-on runs on 3.6 to 5.3, and each thing 5.3 move
 | Overriding a linked collection nothing in the scene holds | Made | Refused by Blender. `bl_library_override` MAKE does it |
 | Minimum-stretch unwrap | Solves | Can collapse or flip faces on a creature with its limbs cut; `bl_unwrap_organic` redoes it with ANGLE and says so (`methodFallback`) |
 | Cycles bake past an island | Writes the island's texels | Also writes the texels that only touch an island, on its low sides; the bake suites read their claims on the island texels |
+| Vector Transform node's first input | The vector | A light index. The vector comes second, so a script that links by position links nothing |
 | A pose asset's preview | Made | None without a scene camera; `bl_create_pose_asset` says why (`previewNote`) |
 | Tracking after a proxy build, with no window | Cancelled | Works; the note in `bl_set_clip` stays for the earlier builds |
 
@@ -198,7 +217,7 @@ A build behaves differently with other add-ons beside it, other preferences, or 
 
 ## A prompt that works
 
-> Call bl_status and tell me the exact Blender build. If it isn't one of 3.6.23, 4.2.17, 4.4.0, 5.0.1, 5.2.1 or 5.3.0, say so before doing anything else, and for each area this task touches, do one small write with a read-back and report the result before the real work.
+> Call bl_status and tell me the exact Blender build. If it isn't one of 3.6.23, 4.2.17, 4.2.23, 4.4.0, 5.0.1, 5.2.1 or 5.3.0, say so before doing anything else, and for each area this task touches, do one small write with a read-back and report the result before the real work.
 
 ## Checklist: versions
 

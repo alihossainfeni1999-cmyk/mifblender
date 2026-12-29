@@ -39,7 +39,8 @@ from . import ops_common
 from . import childproc                          # no window; one heavy job at a time under a memory ceiling
 from . import drawcheck                          # can this Blender draw at all, asked before a draw
 
-from .ops_common import (set_data_colorspace, abs_output_path, MifOpError, get_object, simulation_guard, _is_id_struct, check_output_path, check_writable_dir, finite_float, finite_floats, finite_int,
+from .ops_common import own_layers
+from .ops_common import (caller_gave_up, set_data_colorspace, abs_output_path, MifOpError, get_object, simulation_guard, _is_id_struct, check_output_path, check_writable_dir, finite_float, finite_floats, finite_int,
                          file_before, reject_unknown, replaced_fields, rna_properties, take,
                          take_bool, take_float, take_int, write_rna_property)
 
@@ -194,7 +195,9 @@ _RENDER_KEYS = {"filePath", "output", "frame", "samples", "resolutionX", "resolu
                 "noGpu",
                 # REVIEW RENDERS (1.4): ops_lookdev.REVIEW_KEYS, spelt out for parity_check's static read
                 "mode", "clayColor", "wireColor", "wirePx", "silhouette", "preview", "soloLight", "castCheck",
-                "normalSpace", "reviewRegions", "reviewAsset"}
+                "normalSpace", "reviewRegions", "reviewAsset",
+                # 1.6: render in a second Blender and answer a job at once
+                "background", "memoryLimitGB"}
 _STILL_BACKENDS = ("NONE", "OPTIX", "CUDA", "HIP", "METAL", "ONEAPI")
 
 
@@ -311,6 +314,34 @@ def cycles_device_state(sc):
     gpu = scene_dev == "GPU" and bool(enabled)
     return {"sceneDevice": scene_dev, "computeDeviceType": cdt, "enabledDevices": enabled,
             "rendersOn": "GPU" if gpu else "CPU", "backend": cdt if gpu else "CPU"}
+
+
+_SOFTWARE_GL = ("llvmpipe", "softpipe", "swiftshader", "microsoft basic render", "gdi generic", "lavapipe")
+
+
+def render_device(sc):
+    """What rendered `sc`: {rendersOn CPU or GPU, backend, ...} for any engine. Cycles answers cycles_device_state; EEVEE
+    and Workbench draw through the graphics driver, so theirs is the driver's own backend and renderer - and a software
+    rasteriser there is the CPU, whatever it is called. Read AFTER the render: a background Blender has no driver
+    context before its first one."""
+    if "CYCLES" in sc.render.engine:
+        return cycles_device_state(sc)
+    try:
+        import gpu                                             # noqa: PLC0415 - no driver, no module on some builds
+        backend, name = str(gpu.platform.backend_type_get()), str(gpu.platform.renderer_get())
+    except Exception as exc:                                   # noqa: BLE001 - no context: say so, never guess
+        return {"rendersOn": None, "backend": None, "renderer": None,
+                "note": "the graphics driver did not answer (%s), so what drew this is not known" % type(exc).__name__}
+    soft = any(w in name.lower() for w in _SOFTWARE_GL)
+    return {"rendersOn": "CPU" if soft else "GPU", "backend": backend, "renderer": name}
+
+
+def _gpu_render_failed(exc, sc):
+    """The refusal for a Cycles render whose OptiX kernel would not load (the text the driver gives names no way out)."""
+    note = ("this driver and this Blender do not agree on OptiX, though OptiX lists the card. Pass computeBackend CUDA "
+            "(the same card without OptiX), or device CPU in set_render_settings. NOTHING was rendered.")
+    return MifOpError("Cycles could not start on %s: %s - %s"
+                      % (cycles_device_state(sc)["backend"], str(exc).strip().splitlines()[0][:200], note))
 
 
 def backends_with_devices():
@@ -4053,8 +4084,8 @@ def op_set_render_settings(params):
 
 
 # A RENDER REGION (1.3 gap audit, 2026-10-19): a test render of the area that changed - a face, a material, a fix -
-# instead of the whole frame. region [minX, minY, maxX, maxY] in 0-1 of the frame, Blender's border convention (origin
-# bottom left), or regionPx [x0, y0, x1, y1] in output pixels from the TOP left (an image's convention); crop (default
+# instead of the whole frame. region [minX, minY, maxX, maxY] in 0-1 of the frame from the TOP left (after 1.5.7; through 1.5.7 it was
+# Blender's bottom-up border convention before), or regionPx [x0, y0, x1, y1] in output pixels from the top left; crop (default
 # true) writes only the region, false the full frame with the rest empty. RenderSettings.use_border / border_* /
 # use_crop_to_border (present on 3.6-5.2). render_still sets them for the render and puts the scene's back after;
 # render_animation sets them in the child process only (the session's scene is not touched).
@@ -4080,7 +4111,11 @@ def _parse_region(params, sc, tail):
     h = _dim("resolutionY", sc.render.resolution_y) * pct / 100.0
     box = finite_floats(list(raw), "region" if reg is not None else "regionPx")
     if reg is not None:
-        x0, y0, x1, y1 = box
+        # TOP LEFT, LIKE regionPx AND THE REPLY (spec 1.5, found twice 2026-12-06): region was written to the border as
+        # given, Blender's bottom-up convention, while the reply said "origin top left" - a box meant for the bottom of
+        # the frame rendered the top band. Both inputs now share the reply's origin; the border is flipped here.
+        x0, x1 = box[0], box[2]
+        y0, y1 = 1.0 - box[3], 1.0 - box[1]
     else:
         x0, x1 = box[0] / w, box[2] / w
         y0, y1 = 1.0 - box[3] / h, 1.0 - box[1] / h
@@ -4329,7 +4364,7 @@ def op_render_still(params):
     BLOCKS Blender for the whole render. Start with small resolution/samples; a heavy frame will
     exceed the addon's main-thread job timeout and read as a hung bridge.
 
-    region [x0, y0, x1, y1] (0-1, origin bottom left) or regionPx (pixels, origin top left) renders only that box;
+    region [x0, y0, x1, y1] (0-1, origin top left) or regionPx (pixels, origin top left) renders only that box;
     crop (default true) writes the box alone. The scene's own border is put back after; the reply's region names the
     box in pixels.
     reviewRegions [{name, box, units}] measures exposure and alpha coverage in top-left saved image boxes.
@@ -4340,14 +4375,158 @@ def op_render_still(params):
 
     THE DEVICE (1.5.2): a Cycles scene asking for the GPU with no compute device enabled is refused unless
     allowCpuFallback; every Cycles render's reply has `device` - the scene's device, the backend, the devices, rendersOn.
+
+    background true renders a copy of this session (unsaved changes included) in a second, hidden Blender and answers a
+    jobId at once, so a long render does not hold this Blender or outlast the caller's wait. render_status {jobId} polls it;
+    once it ends, `still` there is this op's whole reply. It takes one of the machine-wide heavy-job slots, under a memory
+    ceiling (memoryLimitGB, 0 for none), and needs writeStill: the picture is read from the file (returnImage is refused).
     """
     reject_unknown(params, _RENDER_KEYS, "render_still")
+    if take_bool(params, "background", default=False):
+        return _render_still_background(params)
+    if params.get("memoryLimitGB") is not None:
+        raise MifOpError("memoryLimitGB is the ceiling of a background render's process - pass background true with it. "
+                         "NOTHING was rendered.")
     no_gpu = drawcheck.choice(params.get("noGpu"))
     also = "BLENDER_WORKBENCH" if params.get("silhouette") else None
     with drawcheck.engine(bpy.context.scene, no_gpu, also=also) as instead:
         out = _render_still(params)
     if instead is not None:
         out.update(instead)
+    return out
+
+
+# A LONG STILL OUTLASTS THE CALLER (found 2026-12-06: a 256-sample picture ran past the 180 s read timeout, and the render was
+# then done by hand with `blender -b`). The bake's way: a copy of this session, a second Blender, a job to poll.
+_STILL_JOB_SCRIPT = r'''
+import json, sys
+sys.path.insert(0, @@ADDON@@)
+import bpy
+from MifBlender import ops_common, ops_render
+spec = json.load(open(@@SPEC@@, encoding="utf-8"))
+ops_common.PROJECT_ROOT_OVERRIDE = spec.get("projectRoot")
+try:
+    out = {"ok": True, "still": ops_render.op_render_still(spec["params"])}
+except Exception as exc:
+    out = {"ok": False, "error": str(exc)[:4000], "type": type(exc).__name__}
+json.dump(out, open(@@OUT@@, "w", encoding="utf-8"), default=str)
+'''
+
+
+def _render_still_background(params):
+    """render_still background: this session copied, one frame of the copy rendered by a second Blender; the job's start."""
+    import json       # noqa: PLC0415
+    import shutil     # noqa: PLC0415
+    import tempfile   # noqa: PLC0415
+    tail = "NOTHING was rendered."
+    sc = bpy.context.scene
+    for key, bad, why in (("writeStill", params.get("writeStill") is False, "the job's picture is its file"),
+                          ("returnImage", params.get("returnImage") is True, "the picture does not exist when this answers; "
+                           "read the file once render_status says it is done")):
+        if bad:
+            raise MifOpError("background and %s %s do not go together: %s. %s" % (key, params[key], why, tail))
+    mem_gb = take_float(params, "memoryLimitGB", default=None)
+    if mem_gb is not None and mem_gb < 0:
+        raise MifOpError("memoryLimitGB is 0 or more (0: no ceiling), got %g. %s" % (mem_gb, tail))
+    frame = take_float(params, "frame", default=None)              # read here: a refusal after the start would leave the job running
+    frame = finite_int(frame, "frame") if frame is not None else sc.frame_current
+    child = {k: v for k, v in params.items() if k not in ("background", "memoryLimitGB", "output") and v is not None}
+    raw = take(params, "filePath", "output", default=None, kind=str)
+    target = bpy.path.abspath(str(raw)) if raw else bpy.path.abspath(sc.render.filepath)
+    if not target:
+        raise MifOpError("no output path is set - pass filePath, or set one with set_render_settings. %s" % tail)
+    check_output_path(raw, target, "rendered")
+    child["filePath"] = target                     # whole: the copy lies elsewhere, so // would mean another folder there
+    camera = params.get("camera")
+    if camera is not None and (bpy.data.objects.get(str(camera)) is None or bpy.data.objects[str(camera)].type != "CAMERA"):
+        raise MifOpError("camera names %r, which is not a camera. %s" % (camera, tail))
+    if camera is None and sc.camera is None and not sequencer_renders(sc):
+        raise MifOpError("there is no scene camera, so there is nothing to render from. %s" % tail)
+    _still_backend(sc, params, tail)               # an unknown or absent backend is refused here, not minutes later
+    # THE DEVICE GOES WITH IT: the second Blender starts from factory settings, where no compute device is enabled
+    if params.get("computeBackend") is None and "CYCLES" in sc.render.engine:
+        state = cycles_device_state(sc)
+        if state["rendersOn"] == "GPU" and state["backend"] in _STILL_BACKENDS:
+            child["computeBackend"] = state["backend"]
+    exe = bpy.app.binary_path
+    if not exe or not os.path.isfile(exe):
+        raise MifOpError("bpy.app.binary_path is '%s', which is not a file, so no second Blender can start. %s" % (exe, tail))
+    sid, held = childproc.acquire("blender render", os.path.basename(target))
+    if sid is None:
+        raise MifOpError(childproc.busy_message("render_still", held) + " " + tail)
+    _JOB_SEQ[0] += 1
+    job_id = "rstill%d_%d" % (os.getpid(), _JOB_SEQ[0])
+    work = os.path.join(tempfile.gettempdir(), "MifBridge", "render_still", "%s_%s" % (time.strftime("%Y%m%d_%H%M%S"), job_id))
+    log_fh = None
+    try:
+        os.makedirs(work, exist_ok=True)
+        blend, spec, out, script, log = (os.path.join(work, n) for n in
+                                         ("session.blend", "spec.json", "result.json", "job.py", "render.log"))
+        bpy.ops.wm.save_as_mainfile(filepath=blend, copy=True)
+        late = caller_gave_up(time.time())
+        if late is not None:
+            raise MifOpError("the caller stopped waiting %.1f s ago, while the session copy was written - no render was "
+                             "started. %s" % (late, tail))
+        with open(spec, "w", encoding="utf-8") as fh:
+            json.dump({"params": child, "projectRoot": os.path.dirname(bpy.data.filepath) if bpy.data.filepath else None}, fh)
+        addon = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(script, "w", encoding="utf-8") as fh:
+            fh.write(_STILL_JOB_SCRIPT.replace("@@ADDON@@", repr(addon)).replace("@@SPEC@@", repr(spec))
+                     .replace("@@OUT@@", repr(out)))
+        log_fh = open(log, "wb")
+        started = time.time()
+        popen = subprocess.Popen([exe, *childproc.thread_args(), "-b", blend, "--factory-startup", "--python", script],
+                                 **childproc.hidden(dict(stdout=log_fh, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                                         cwd=work)))
+    except Exception as exc:
+        childproc.release(sid)
+        if log_fh is not None:
+            log_fh.close()
+        shutil.rmtree(work, ignore_errors=True)
+        if isinstance(exc, MifOpError):
+            raise
+        raise MifOpError("the background render could not start (%s: %s). %s" % (type(exc).__name__, exc, tail)) from exc
+    watch = childproc.watch(popen, sid, None if mem_gb is None else childproc.memory_limit_bytes(mem_gb), "blender render")
+    _JOBS[job_id] = {"popen": popen, "watch": watch, "logHandle": log_fh, "log": log, "paths": [target], "frames": [frame],
+                     "before": {}, "started": started, "blend": blend, "container": False, "argv": [], "still": out}
+    return {"jobId": job_id, "background": True, "pid": popen.pid, "filePath": target, "frame": frame,
+            "computeBackend": child.get("computeBackend"), "sessionCopy": blend, "log": log,
+            "memoryLimitBytes": watch.limit or None,
+            "note": "rendering a copy of this session, as it was at this call, in a second Blender; render_status {jobId} "
+                    "polls it, and cancel true there stops it"}
+
+
+def _still_job_status(job_id, job, lines):
+    """render_status of a background still: running, or the reply render_still gave in the second Blender."""
+    import json   # noqa: PLC0415
+    code = job["popen"].poll()
+    out = {"jobId": job_id, "kind": "still", "pid": job["popen"].pid, "running": code is None, "exitCode": code,
+           "elapsedSeconds": round(job.get("ended", time.time()) - job["started"], 1), "filePath": job["paths"][0],
+           "log": job["log"], "cancelled": bool(job.get("cancelled")), "job": job["watch"].report()}
+    if code is None:
+        out["logTail"] = _log_tail(job["log"], lines)
+        return out
+    if "ended" not in job:
+        job["ended"] = time.time()
+        out["elapsedSeconds"] = round(job["ended"] - job["started"], 1)
+        job["logHandle"].close()
+        try:
+            os.remove(job["blend"])               # the copy has done its work, and may be gigabytes
+        except OSError:
+            pass
+    try:
+        with open(job["still"], encoding="utf-8") as fh:
+            res = json.load(fh)
+    except (OSError, ValueError):
+        res = {"ok": False, "error": "the render was cancelled" if job.get("cancelled") else
+               "the second Blender ended (exit code %s) without a result - the log's tail says where%s"
+               % (code, "; " + str(out["job"]["killed"]) if (out["job"] or {}).get("killed") else "")}
+    out["ok"] = bool(res.get("ok"))
+    if res.get("ok"):
+        out["still"] = res["still"]
+    else:
+        out["error"] = res.get("error")
+        out["logTail"] = _log_tail(job["log"], lines)
     return out
 
 
@@ -4520,14 +4699,18 @@ def _render_still(params):
                 bpy.ops.render.render(write_still=write_still)
         else:
             bpy.ops.render.render(write_still=write_still)
-    except Exception:
+    except Exception as exc:
+        refusal = _gpu_render_failed(exc, sc) if any(m in str(exc) for m in _OPTIX_FAILURE_MARKERS) else None
         _restore_still_settings(sc, still_before)
+        if refusal is not None:
+            raise refusal from exc
         raise
     finally:
         if region_saved is not None:
             _restore_region(sc, region_saved)
         review_failed = review_restore(review_undo)
     elapsed = time.time() - t0
+    rendered_on = render_device(sc) if device_state is None else None
 
     # THE MEASUREMENT. render() returns FINISHED whether or not anything reached disk, so the file
     # is stat'd rather than trusted - and compared against what was there before.
@@ -4619,9 +4802,10 @@ def _render_still(params):
                              sceneBorderRestored=True)
     if backend_reply is not None:
         out["computeBackend"] = backend_reply
-    # EVERY CYCLES RENDER NAMES ITS DEVICE (1.5.2): read before the render, from what Cycles reads
+    # EVERY RENDER NAMES ITS DEVICE (Cycles since 1.5.2, read before the render from what Cycles reads; EEVEE and
+    # Workbench since 1.6, from the graphics driver): a CPU and a GPU proof could not be told apart otherwise
+    out["device"] = device_state if device_state is not None else rendered_on
     if device_state is not None:
-        out["device"] = device_state
         if unmet is not None:
             out["cpuFallback"] = True
             out["deviceNote"] = ("the scene asks for the GPU and compute_device_type %s enables no device here, so this "
@@ -4934,7 +5118,7 @@ def _gpu_log_note(log_text):
     return ("the log shows the OptiX kernel failing to load, which renders no frames on this GPU driver even though "
             "OptiX lists the card. Start the render again with gpuBackend:'CUDA' (render_animation), which uses the same "
             "card without OptiX.")
-_STATUS_KEYS = {"jobId", "job", "id", "logLines"}
+_STATUS_KEYS = {"jobId", "job", "id", "logLines", "cancel"}
 
 # THE JOB TABLE. A render outlives the request that started it, which is the whole point of this
 # pair, so the addon has to remember it somewhere. Module-level and therefore PROCESS-LOCAL: it does
@@ -5277,7 +5461,7 @@ def op_render_animation(params):
     log_path = os.path.join(outdir, "%s.log" % job_id)
     # -S BEFORE -a, and only when a scene was named. Blender applies these left to right and -a
     # starts the render, so anything after it is ignored.
-    argv = [exe, "-b", blend]
+    argv = [exe, *childproc.thread_args(), "-b", blend]
     if scene_name:
         argv += ["-S", sc.name]
     gpu = params.get("gpu") in (True, 1, "true", "True", "1")
@@ -5412,6 +5596,9 @@ def op_render_status(params):
     params:
       jobId / job / id (str)  which job. Omit to list all known jobs.
       logLines (int)          how much log tail to return, 1 to 2000. Default 20.
+      cancel (bool)           with jobId: stop the render's Blender (its own process tree, by pid). Frames already
+                              written stay.
+    A render_still background job answers `still`, that op's whole reply, once it has ended.
     """
     reject_unknown(params, _STATUS_KEYS, "render_status")
     job_id = take(params, "jobId", "job", "id", kind=str)
@@ -5421,6 +5608,9 @@ def op_render_status(params):
     if not 1 <= lines <= 2000:
         raise MifOpError("logLines is how many lines of the log's tail to return, 1 to 2000 - got %d." % lines)
 
+    cancel = take_bool(params, "cancel", default=False)
+    if cancel and not job_id:
+        raise MifOpError("cancel stops one render - pass its jobId. NOTHING was stopped.")
     if not job_id:
         return {
             "ok": True,
@@ -5445,6 +5635,16 @@ def op_render_status(params):
                       "that the render is unfinished." % job_id),
         }
 
+    if cancel and job["popen"].poll() is None:
+        job["cancelled"] = True
+        childproc.kill_tree(job["popen"].pid)
+        try:
+            job["popen"].wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            raise MifOpError("render '%s' (pid %d) did not end within 15 s of being stopped - ask again."
+                             % (job_id, job["popen"].pid))
+    if job.get("still"):
+        return _still_job_status(job_id, job, lines)
     code = job["popen"].poll()
     running = code is None
 
@@ -5464,6 +5664,7 @@ def op_render_status(params):
         "jobId": job_id,
         "pid": job["popen"].pid,
         "running": running,
+        "cancelled": bool(job.get("cancelled")),
         "exitCode": code,
         "elapsedSeconds": round(time.time() - job["started"], 1),
         "framesExpected": len(job["frames"]),
@@ -6550,8 +6751,8 @@ def op_preview_garment(params):
                                 % (key, img.name, img.colorspace_settings.name))
         tex_info = {k: (v.filepath or v.name) for k, v in imgs.items()} if imgs else None
         deps = bpy.context.evaluated_depsgraph_get()
-        mesh = bpy.data.meshes.new_from_object(src.evaluated_get(deps), preserve_all_data_layers=True,
-                                               depsgraph=deps)
+        mesh = own_layers(bpy.data.meshes.new_from_object(src.evaluated_get(deps), preserve_all_data_layers=True,
+                                               depsgraph=deps))
         made["meshes"].append(mesh)
         mesh.transform(src.matrix_world)
         scene = bpy.data.scenes.new("MifGarmentPreview")

@@ -44,6 +44,7 @@ except ImportError:                     # pragma: no cover - every Blender 3.6-5
     np = None
 
 from .game_ready_build import over_budget_note
+from .ops_common import own_layers
 from .ops_common import remove_objects, MifOpError, finite_float, reject_unknown, take, take_bool, take_float, take_int
 from .ops_create import _created, _link_new, _place, _place_values, _resolve_collection
 from .ops_mesh import _bvh_crossing_pairs, op_create_collision_hull, op_uv_unwrap, uv_degeneracy
@@ -873,7 +874,7 @@ def _decimate(mesh, target):
         mod.ratio = max(1e-4, min(1.0, target / float(tris)))
         mod.use_collapse_triangulate = True
         depsgraph = bpy.context.evaluated_depsgraph_get()
-        reduced = bpy.data.meshes.new_from_object(tmp.evaluated_get(depsgraph))
+        reduced = own_layers(bpy.data.meshes.new_from_object(tmp.evaluated_get(depsgraph)))
     finally:
         remove_objects([tmp])
     bpy.data.meshes.remove(mesh)
@@ -887,7 +888,7 @@ def _untangle_lod(sources, lod):
     far LOD is not worth refusing the rock."""
     want = len(lod.data.polygons)
     for source, k, ease in [(source, k, ease) for source in sources for k in sorted(range(-4, 5), key=abs) for ease in (0, 2, 6)]:
-        trial = lod.data.copy() if k == 0 else _decimate(source.copy(), round(want * (1 + 0.02 * k)))
+        trial = own_layers(lod.data.copy()) if k == 0 else _decimate(source.copy(), round(want * (1 + 0.02 * k)))
         try:
             _untangle_rock(trial, ease=ease)
         except MifOpError as exc:

@@ -56,18 +56,41 @@ def with_emitter(src):
 # An event: {op: "UpdateAsync"|"SetAsync"|"GetAsync"|"RemoveAsync"|"IncrementAsync"|"*", store: name|"*", key: key|"*",
 #            nth: first matching call it acts on (1-based, default 1), count: how many matching calls from nth (default 1,
 #            0 = every one after), after / before: seconds since the stand-in started (a window, either or both),
-#            do: "fail"|"stall"|"lock"|"unlock", seconds: a stall's length, then: "fail" to fail after a stall,
+#            do: "fail"|"fail_after_write"|"stall"|"lock"|"unlock", seconds: a stall's length, then: "fail" after a stall,
 #            field: the lock's field (default "Lock"), session: the foreign session id (default "MifForeignServer")}
-STAND_IN = r'''-- MifBridge DataStore stand-in: written by rbx_play_probe (fault_store) for one play test, removed after.
--- Answers like DataStoreService:GetDataStore(name) in memory, and fails, stalls or holds a foreign lock on cue.
+STAND_IN = r'''-- In-memory stores for Studio tests. Require this module only in Studio.
+-- Use :GetDataStore(name, scope), :GetHashMap(name) or :GetSortedMap(name).
+-- M.now() returns seconds. M.warp(seconds) advances the clock, including expiry and scheduled time windows.
+-- M.schedule({op="UpdateAsync", nth=2, ["do"]="fail_after_write"}) loses a committed write's reply.
+-- Use "fail" before a call or "stall" with seconds to delay it.
+-- JSONEncode(M.snapshot()) for a restart. Set this module's Snapshot attribute to that JSON before requiring it.
+-- The snapshot keeps the clock and records. Fault schedules and call counters start fresh.
+-- One server only. No network, contention retries, caches, throttling, quotas, queues or ordered data stores.
+-- JSON values only. Version ids are local. All writes are kept without hourly compaction or retention limits.
+-- No key listing, version deletion, subscriptions or validation of service-specific size and metadata limits.
 local HttpService = game:GetService("HttpService")
 local M = { isStandIn = true }
 local t0 = os.clock()
+local saved = script:GetAttribute("Snapshot")
+local state = if saved then HttpService:JSONDecode(saved) else {}
+local epoch = state.now or os.time()
+local epochStart = epoch
+function M.now()
+	return epoch + (os.clock() - t0)
+end
+function M.warp(seconds)
+	assert(type(seconds) == "number" and seconds >= 0 and seconds < math.huge, "warp needs non-negative seconds")
+	epoch += seconds
+	return M.now()
+end
 local okS, schedule = pcall(function() return HttpService:JSONDecode(script:GetAttribute("Schedule") or "[]") end)
 if not okS or type(schedule) ~= "table" then schedule = {} end
 local okD, seed = pcall(function() return HttpService:JSONDecode(script:GetAttribute("Seed") or "{}") end)
 if not okD or type(seed) ~= "table" then seed = {} end
-local data = {}          -- store name -> key -> value (a JSON copy, as a real store serialises)
+local data = state.data or {}      -- store name -> key -> versions, oldest first
+local hashes = state.hashes or {}
+local sorted = state.sorted or {}
+local serial = state.serial or 0
 local seen = {}          -- event index -> matching calls so far
 local fired = {}         -- event index -> times it acted
 local calls = {}         -- op -> count
@@ -79,19 +102,48 @@ local function copy(v)
 	if v == nil then return nil end
 	return HttpService:JSONDecode(HttpService:JSONEncode({ v = v })).v
 end
+function M.snapshot()
+	return copy({ data = data, hashes = hashes, sorted = sorted, serial = serial, now = M.now() })
+end
+local function latest(store, key)
+	local versions = store[key]
+	return versions and versions[#versions]
+end
+local function readVersion(row)
+	if not row or row.IsDeleted then return nil, nil end
+	local info = { Version = row.Version, CreatedTime = row.created, UpdatedTime = row.CreatedTime }
+	function info:GetUserIds() return copy(row.users) end
+	function info:GetMetadata() return copy(row.metadata) end
+	return copy(row.value), info
+end
+local function commit(store, key, value, users, metadata)
+	local old = latest(store, key)
+	local now = math.floor(M.now() * 1000)
+	local row = { value = copy(value), users = copy(users or {}), metadata = copy(metadata or {}),
+		CreatedTime = now, created = if old then old.created else now, IsDeleted = value == nil }
+	serial += 1
+	row.Version = tostring(serial)
+	store[key] = store[key] or {}
+	table.insert(store[key], row)
+	return row
+end
 for storeName, keys in pairs(seed) do
-	data[storeName] = {}
+	data[storeName] = data[storeName] or {}
 	if type(keys) == "table" then
-		for k, v in pairs(keys) do data[storeName][tostring(k)] = copy(v) end
+		for k, v in pairs(keys) do
+			if not data[storeName][tostring(k)] then commit(data[storeName], tostring(k), v) end
+		end
 	end
 end
 local function note(entry)
 	if #log < 300 then table.insert(log, entry) end
 end
-local function matching(op, storeName, key)
-	local now = os.clock() - t0
+local function matching(op, storeName, key, writing, memory)
+	local now = M.now() - epochStart
 	local hits = {}
 	for i, ev in ipairs(schedule) do
+		if ev["do"] == "fail_after_write" and not writing then continue end
+		if memory and (ev["do"] == "lock" or ev["do"] == "unlock") then continue end
 		if (ev.op == nil or ev.op == "*" or ev.op == op) and (ev.store == nil or ev.store == "*" or ev.store == storeName)
 			and (ev.key == nil or ev.key == "*" or ev.key == key) then
 			if (ev.after == nil or now >= ev.after) and (ev.before == nil or now < ev.before) then
@@ -106,23 +158,19 @@ local function matching(op, storeName, key)
 	end
 	return hits
 end
-local function lockOf(ev)
-	return ev.field or "Lock", { Session = ev.session or "MifForeignServer", Time = os.time() }
-end
--- Runs the schedule for one call: locks and unlocks act on the stored value; a stall waits; a fail raises.
+-- A cancelled transform has no committed write whose reply can be lost.
 local keyCalls = {}      -- store/key/op -> count
-local function cue(op, storeName, key)
+local function cue(op, storeName, key, writing, memory)
 	calls[op] = (calls[op] or 0) + 1
 	keyCalls[storeName .. "/" .. key .. "/" .. op] = (keyCalls[storeName .. "/" .. key .. "/" .. op] or 0) + 1
-	local store = data[storeName]
-	for _, ev in ipairs(matching(op, storeName, key)) do
-		note({ t = math.floor((os.clock() - t0) * 1000) / 1000, op = op, store = storeName, key = key, did = ev["do"] })
+	local lost
+	for _, ev in ipairs(matching(op, storeName, key, writing, memory)) do
+		note({ t = M.now() - epochStart, op = op, store = storeName, key = key, did = ev["do"] })
 		if ev["do"] == "lock" or ev["do"] == "unlock" then
-			local field, lock = lockOf(ev)
-			local v = store[key]
-			if type(v) ~= "table" then v = {} end
-			v[field] = if ev["do"] == "lock" then lock else nil
-			store[key] = v
+			local session = if ev["do"] == "lock" then ev.session or "MifForeignServer" else nil
+			M.setLock(storeName, key, session, ev.field)
+		elseif ev["do"] == "fail_after_write" then
+			lost = ev.message or ("scheduled failure after write (" .. op .. " " .. key .. ")")
 		elseif ev["do"] == "stall" then
 			task.wait(ev.seconds or 5)
 			if ev["then"] == "fail" then
@@ -132,6 +180,7 @@ local function cue(op, storeName, key)
 			error(ev.message or ("MifBridge stand-in: scheduled failure (" .. op .. " " .. tostring(key) .. ")"), 0)
 		end
 	end
+	return lost
 end
 local function enter(storeName, key)
 	local id = storeName .. "/" .. key
@@ -139,17 +188,27 @@ local function enter(storeName, key)
 	maxInFlight[id] = math.max(maxInFlight[id] or 0, inFlight[id])
 	return id
 end
-local function leave(id)
+-- apply returns whether it wrote, followed by the service's return values, including nils.
+local function write(op, storeName, key, apply, memory)
+	local id = enter(storeName, key)
+	local result = table.pack(pcall(function()
+		local lost = cue(op, storeName, key, true, memory)
+		local values = table.pack(apply())
+		if values[1] and lost then error(lost, 0) end
+		return table.unpack(values, 2, values.n)
+	end))
 	inFlight[id] -= 1
+	if not result[1] then error(result[2], 0) end
+	return table.unpack(result, 2, result.n)
 end
 -- Live, UpdateAsync refuses a transform that yields ("Callbacks cannot yield"): a DataStore, HTTP or task.wait call
 -- inside it. Calling the transform directly ran such a callback without complaint, so code reading another store inside
 -- it passed every Studio test and failed every live call. It runs in a coroutine here; one that is not dead after its
 -- first resume yielded, is closed so it never resumes, and the call fails as live does, writing nothing.
 local yielded = 0
-local function runTransform(transform, old, storeName, key)
+local function runTransform(transform, old, storeName, key, ...)
 	local co = coroutine.create(transform)
-	local okR, new = coroutine.resume(co, old, nil)
+	local okR, new, second, third = coroutine.resume(co, old, ...)
 	if not okR then
 		error(new, 0)
 	end
@@ -159,7 +218,23 @@ local function runTransform(transform, old, storeName, key)
 		note({ t = math.floor((os.clock() - t0) * 1000) / 1000, op = "UpdateAsync", store = storeName, key = key, did = "yieldRefused" })
 		error("Callbacks cannot yield", 0)
 	end
-	return new
+	return new, second, third
+end
+
+local function pages(rows, count)
+	local first = 1
+	local p = { IsFinished = #rows <= count }
+	function p:GetCurrentPage()
+		local out = {}
+		for i = first, math.min(first + count - 1, #rows) do table.insert(out, rows[i]) end
+		return out
+	end
+	function p:AdvanceToNextPageAsync()
+		assert(not self.IsFinished, "already on the last page")
+		first += count
+		self.IsFinished = first + count > #rows
+	end
+	return p
 end
 
 function M:GetDataStore(name, scope)
@@ -170,69 +245,219 @@ function M:GetDataStore(name, scope)
 	function S:GetAsync(key)
 		key = tostring(key)
 		cue("GetAsync", storeName, key)
-		return copy(store[key]), nil
+		return readVersion(latest(store, key))
 	end
-	function S:SetAsync(key, value)
+	function S:SetAsync(key, value, users, options)
 		key = tostring(key)
-		local id = enter(storeName, key)
-		local ok, err = pcall(cue, "SetAsync", storeName, key)
-		if ok then store[key] = copy(value) end
-		leave(id)
-		if not ok then error(err, 0) end
-		return "MifStandInVersion"
+		return write("SetAsync", storeName, key, function()
+			assert(value ~= nil, "use RemoveAsync to delete a key")
+			local row = commit(store, key, value, users, options and options:GetMetadata())
+			return true, row.Version
+		end)
 	end
 	function S:UpdateAsync(key, transform)
 		key = tostring(key)
-		local id = enter(storeName, key)
-		local ok, err = pcall(cue, "UpdateAsync", storeName, key)
-		local result = nil
-		if ok then
-			ok, err = pcall(function()
-				local new = runTransform(transform, copy(store[key]), storeName, key)
-				if new ~= nil then
-					store[key] = copy(new)
-				end
-				result = copy(if new ~= nil then new else nil)
-			end)
-		end
-		leave(id)
-		if not ok then error(err, 0) end
-		return result, nil
+		return write("UpdateAsync", storeName, key, function()
+			local old, info = readVersion(latest(store, key))
+			local new, users, metadata = runTransform(transform, old, storeName, key, info)
+			if new == nil then return false, nil, nil end
+			return true, readVersion(commit(store, key, new, users, metadata))
+		end)
 	end
 	function S:RemoveAsync(key)
 		key = tostring(key)
-		local id = enter(storeName, key)
-		local ok, err = pcall(cue, "RemoveAsync", storeName, key)
-		local old = store[key]
-		if ok then store[key] = nil end
-		leave(id)
-		if not ok then error(err, 0) end
-		return copy(old), nil
+		return write("RemoveAsync", storeName, key, function()
+			local old = latest(store, key)
+			if not old or old.IsDeleted then return false, nil, nil end
+			commit(store, key, nil)
+			return true, readVersion(old)
+		end)
 	end
-	function S:IncrementAsync(key, delta)
+	function S:IncrementAsync(key, delta, users, options)
 		key = tostring(key)
-		local id = enter(storeName, key)
-		local ok, err = pcall(cue, "IncrementAsync", storeName, key)
-		if ok then store[key] = (tonumber(store[key]) or 0) + (delta or 1) end
-		leave(id)
-		if not ok then error(err, 0) end
-		return store[key]
+		return write("IncrementAsync", storeName, key, function()
+			local old = readVersion(latest(store, key))
+			if old == nil then old = 0 end
+			if delta == nil then delta = 1 end
+			assert(type(old) == "number" and old % 1 == 0 and type(delta) == "number" and delta % 1 == 0,
+				"IncrementAsync needs an integer value and delta")
+			local row = commit(store, key, old + delta, users, options and options:GetMetadata())
+			return true, row.value
+		end)
+	end
+	function S:GetVersionAsync(key, version)
+		key = tostring(key)
+		cue("GetVersionAsync", storeName, key)
+		for _, row in ipairs(store[key] or {}) do
+			if row.Version == version then return readVersion(row) end
+		end
+		return nil, nil
+	end
+	function S:GetVersionAtTimeAsync(key, timestamp)
+		key = tostring(key)
+		cue("GetVersionAtTimeAsync", storeName, key)
+		local versions = store[key] or {}
+		for i = #versions, 1, -1 do
+			if versions[i].CreatedTime <= timestamp then return readVersion(versions[i]) end
+		end
+		return nil, nil
+	end
+	function S:ListVersionsAsync(key, direction, minDate, maxDate, pageSize)
+		key = tostring(key)
+		cue("ListVersionsAsync", storeName, key)
+		local rows, versions = {}, store[key] or {}
+		for i = 1, #versions do
+			local index = if direction == Enum.SortDirection.Descending then #versions + 1 - i else i
+			local row = versions[index]
+			if row.CreatedTime >= (minDate or 0) and (not maxDate or maxDate == 0 or row.CreatedTime <= maxDate) then
+				table.insert(rows, { Version = row.Version, CreatedTime = row.CreatedTime, IsDeleted = row.IsDeleted })
+			end
+		end
+		if not pageSize or pageSize == 0 then pageSize = 100 end
+		assert(pageSize >= 1 and pageSize <= 100 and pageSize % 1 == 0, "pageSize is 1-100")
+		return pages(rows, pageSize)
 	end
 	return S
+end
+
+-- A tie on sortKey is broken by key. Bounds without a key exclude the whole tied group.
+local function compare(a, b)
+	local x, y = a.sortKey, b.sortKey
+	if x ~= y then
+		if x == nil then return -1 end
+		if y == nil then return 1 end
+		if type(x) ~= type(y) then return if type(x) == "number" then -1 else 1 end
+		return if x < y then -1 else 1
+	end
+	if not a.key or not b.key or a.key == b.key then return 0 end
+	return if a.key < b.key then -1 else 1
+end
+
+local function memoryMap(name, ordered)
+	local maps = if ordered then sorted else hashes
+	maps[name] = maps[name] or {}
+	local items = maps[name]
+	local function live(key)
+		local row = items[key]
+		if row and row.expires <= M.now() then
+			items[key] = nil
+			return nil
+		end
+		return row
+	end
+	local function put(key, value, expiration, sortKey)
+		assert(value ~= nil, "use RemoveAsync to delete a key")
+		assert(type(expiration) == "number" and expiration % 1 == 0 and expiration >= 0 and expiration <= 3888000,
+			"expiration is 0-3888000 seconds")
+		assert(sortKey == nil or type(sortKey) == "number" or type(sortKey) == "string",
+			"sortKey is a number or string")
+		items[key] = { value = copy(value), expires = M.now() + expiration, sortKey = sortKey }
+	end
+	local map = {}
+	function map:GetAsync(key)
+		key = tostring(key)
+		cue("GetAsync", name, key, false, true)
+		local row = live(key)
+		local value = if row then copy(row.value) else nil
+		if ordered then return value, row and row.sortKey end
+		return value
+	end
+	function map:SetAsync(key, value, expiration, sortKey)
+		key = tostring(key)
+		return write("SetAsync", name, key, function()
+			put(key, value, expiration, if ordered then sortKey else nil)
+			return true, true
+		end, true)
+	end
+	function map:UpdateAsync(key, transform, expiration)
+		key = tostring(key)
+		return write("UpdateAsync", name, key, function()
+			local row = live(key)
+			local old = if row then copy(row.value) else nil
+			local value, sortKey
+			if ordered then
+				value, sortKey = runTransform(transform, old, name, key, row and row.sortKey)
+			else
+				value = runTransform(transform, old, name, key)
+			end
+			if value == nil then
+				if ordered then return false, nil, nil end
+				return false, nil
+			end
+			put(key, value, expiration, sortKey)
+			if ordered then return true, copy(value), sortKey end
+			return true, copy(value)
+		end, true)
+	end
+	function map:RemoveAsync(key)
+		key = tostring(key)
+		return write("RemoveAsync", name, key, function()
+			local exists = live(key) ~= nil
+			items[key] = nil
+			return exists
+		end, true)
+	end
+	local function rows()
+		local out = {}
+		for key in pairs(items) do
+			local row = live(key)
+			if row then table.insert(out, { key = key, value = copy(row.value), sortKey = row.sortKey }) end
+		end
+		return out
+	end
+	if ordered then
+		function map:GetSizeAsync()
+			cue("GetSizeAsync", name, "", false, true)
+			return #rows()
+		end
+		function map:GetRangeAsync(direction, count, lower, upper)
+			cue("GetRangeAsync", name, "", false, true)
+			assert(direction == Enum.SortDirection.Ascending or direction == Enum.SortDirection.Descending,
+				"direction is Enum.SortDirection.Ascending or Descending")
+			assert(count >= 1 and count <= 200 and count % 1 == 0, "count is 1-200")
+			local all, out = rows(), {}
+			table.sort(all, function(a, b)
+				local order = compare(a, b)
+				return if direction == Enum.SortDirection.Descending then order > 0 else order < 0
+			end)
+			for _, row in ipairs(all) do
+				if (not lower or compare(row, lower) > 0) and (not upper or compare(row, upper) < 0) then
+					table.insert(out, row)
+					if #out == count then break end
+				end
+			end
+			return out
+		end
+	else
+		function map:ListItemsAsync(count)
+			cue("ListItemsAsync", name, "", false, true)
+			assert(count >= 1 and count <= 200 and count % 1 == 0, "count is 1-200")
+			return pages(rows(), count)
+		end
+	end
+	return map
+end
+
+function M:GetHashMap(name)
+	return memoryMap(name, false)
+end
+function M:GetSortedMap(name)
+	return memoryMap(name, true)
 end
 function M:GetRequestBudgetForRequestType()
 	return 100
 end
 -- For self-tests and the census: read or change a stored value directly, add an event, and the report.
 function M.peek(storeName, key)
-	return copy((data[storeName] or {})[tostring(key)])
+	local value = readVersion(latest(data[storeName] or {}, tostring(key)))
+	return value
 end
 function M.setLock(storeName, key, session, field)
 	data[storeName] = data[storeName] or {}
-	local v = data[storeName][tostring(key)]
+	local v = M.peek(storeName, key)
 	if type(v) ~= "table" then v = {} end
-	v[field or "Lock"] = if session then { Session = session, Time = os.time() } else nil
-	data[storeName][tostring(key)] = v
+	v[field or "Lock"] = if session then { Session = session, Time = math.floor(M.now()) } else nil
+	commit(data[storeName], tostring(key), v)
 end
 function M.schedule(ev)
 	table.insert(schedule, ev)
@@ -346,6 +571,7 @@ while #Players:GetPlayers() < want and os.clock() < deadline do task.wait(0.2) e
 local before = script:GetAttribute("Before") or 2
 while os.clock() - t0 < before do task.wait(0.1) end
 take("before")
+--@moduleSpec
 local scratch = workspace:FindFirstChild("MifScratch")
 for _, name in ipairs(tests) do
 	local marker = Instance.new("Folder")
@@ -362,6 +588,28 @@ if standIn then
 end
 emit("done", { t = os.clock() - t0 })
 '''
+
+def spec_runner(plugin_file):
+    """Use the shipped plugin's case runner in the play Script too. The module path travels only as attribute JSON."""
+    with open(plugin_file, encoding="utf-8") as f:
+        plugin = f.read()
+    functions = []
+    for head in ("local function withTimeout(", "function U.runSpec("):
+        start = plugin.index(head)
+        functions.append(plugin[start:plugin.index("\nend\n", start) + 5])
+    block = """do
+local U = {}
+%s
+local path = HttpService:JSONDecode(script:GetAttribute("SpecModule"))
+local mod = find(path)
+if mod and mod:IsA("ModuleScript") then
+	emit("spec", U.runSpec(mod, 10, nil, t0 + script:GetAttribute("After")))
+else
+	emit("spec", { ok = false, error = "check the spec ModuleScript path: " .. table.concat(path, ".") })
+end
+end""" % "\n".join(functions)
+    return RUNNER.replace("--@moduleSpec", block)
+
 
 # ---------------------------------------------------------------- remote fuzz: the server half (Script)
 # Attributes: Config (JSON {roots: [[path]...], census: {module, fn}?, watch: [[path]...], ignore: [keys], wait, controls}),

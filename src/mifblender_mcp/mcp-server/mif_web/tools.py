@@ -349,6 +349,15 @@ def playcanvas_material_create(name: str, data: dict = None) -> dict:
     return call("playcanvas", "material_create", name=name, data=data)
 
 
+def playcanvas_script_create(filename: str, text: str, script: str, entity: str, overwrite: bool = None) -> dict:
+    """Create a PlayCanvas Editor script asset and attach its parsed script to an entity.
+    Read back the asset and the entity's script names. Scratch mode uses the _mif folder and entities under _mif.
+    Overwrite removes the previous asset before creating a replacement with a new id. A failed call can leave the
+    script in Assets or the old asset removed."""
+    return call("playcanvas", "script_create", filename=filename, text=text, script=script, entity=entity,
+                overwrite=overwrite)
+
+
 def playcanvas_asset_upload(filename: str, file: str = None, dataBase64: str = None, type: str = None,
                             name: str = None) -> dict:
     "Upload a local file (or base64 bytes) to the PlayCanvas Editor as a new asset: a glb, fbx, png, jpg... and read back its id and type. Editor route; scratch mode puts it in the _mif folder."
@@ -376,7 +385,7 @@ def playcanvas_time_control(timeScale: float) -> dict:
 
 
 def playcanvas_screenshot(out_file: str = None) -> dict:
-    "A PNG of the PlayCanvas app's canvas at the end of its next frame, written to out_file (default a dated file under the relay's out folder): file, width, height, bytes. Engine route."
+    "Capture the PlayCanvas Editor viewport or the running app's canvas as a PNG. Return file, width, height and bytes. The Editor rejects a single-color viewport. The default is a dated file under the relay's out folder."
     return _shot("playcanvas", call("playcanvas", "screenshot"), out_file, "playcanvas_screenshot.png")
 
 
@@ -447,6 +456,14 @@ def cocos_asset_create(url: str, text: str = None, dataBase64: str = None, overw
     return call("cocos", "asset_create", url=url, text=text, dataBase64=dataBase64, overwrite=overwrite)
 
 
+def cocos_script_create(url: str, text: str, component: str, node: str = None, overwrite: bool = None) -> dict:
+    """Create a Cocos Creator TypeScript component and wait for its class to register.
+    Read back its asset URL and uuid. When node is given, add the component and read back the node's classes.
+    Scratch mode requires db://assets/_mif/ and a node under _mif. Only the attachment takes an undo snapshot.
+    A failed compile can leave the script on disk. An unchanged old registration cannot verify an overwrite."""
+    return call("cocos", "script_create", url=url, text=text, component=component, node=node, overwrite=overwrite)
+
+
 def cocos_asset_import(source: str, url: str, overwrite: bool = None) -> dict:
     "Import a file from disk (glb, fbx, png...) into the Cocos Creator asset database at url and read back its sub-assets. Not undoable. A url with a . or .. segment is refused in every mode; scratch mode: urls under db://assets/_mif/."
     return call("cocos", "asset_import", source=source, url=url, overwrite=overwrite, _timeout=180)
@@ -460,6 +477,11 @@ def cocos_scene_open(scene: str, discardUnsaved: bool = None) -> dict:
 def cocos_scene_save() -> dict:
     "Save the open Cocos Creator scene and read back that it is clean. Not an undo step. Scratch mode saves only a scene under db://assets/_mif/."
     return call("cocos", "scene_save")
+
+
+def cocos_screenshot() -> dict:
+    "Report that Cocos Creator scene view screenshots are unsupported. Use the system screenshot tool on the scene view or capture the running game in Preview."
+    return call("cocos", "screenshot")
 
 
 def cocos_log_read(since: int = None, level: str = None, limit: int = None) -> dict:
@@ -479,7 +501,7 @@ def figma_node_tree(page: str = None, root: str = None, depth: int = None, type:
 
 
 def figma_node_get(node: str) -> dict:
-    "One Figma node's design values by id or name: geometry, rotation, opacity, fills and strokes (#rrggbbaa), corner radius, text and font, auto layout, and a component's or instance's properties."
+    "Read one Figma node by id or name. Includes geometry, rotation, opacity, blend mode, effects, fills and strokes (#rrggbbaa), border widths, corner radii, text and font, auto layout and component properties."
     return call("figma", "node_get", node=node)
 
 
@@ -528,7 +550,8 @@ def figma_image_place(file: str = None, dataBase64: str = None, name: str = None
 
 
 def figma_log_read(since: int = None, level: str = None, limit: int = None) -> dict:
-    "Since the Figma plugin started, the plugin sandbox's own log (a start line and every error that is not a refusal; the plugin UI's console is not read): seq, level, text, t (the time, ms since 1970)."
+    """One sequence for the sandbox start and non-refusal errors, the plugin UI console and uncaught UI errors.
+    Each line has seq, source (sandbox or ui), level, text and t (ms since 1970)."""
     return call("figma", "log_read", since=since, level=level, limit=limit)
 
 
@@ -562,6 +585,14 @@ def figma_export(nodes: list, folder: str = None, format: str = None, scale: flo
         json.dump({"source": "figma", "files": rows}, fh, indent=1)
     return {"ok": not bad and bool(rows), "folder": folder, "manifest": os.path.join(folder, "manifest.json"),
             "files": rows, "count": len(rows), "errors": bad or None}
+
+
+def mif_send_figma_to_godot(node: str, scene: str = None, name: str = None, overwrite: bool = False,
+                            dryRun: bool = False, target: str = "godot", folder: str = None,
+                            project: str = None, studio: int = None, images: dict = None) -> dict:
+    "Turn a Figma frame into editable Godot, Unity UI Toolkit or Roblox UI. Count mapped and skipped layers and check the saved files or editor tree. dryRun reads Figma and returns the plan."
+    from mif_web import figma_godot
+    return figma_godot.send(node, scene, name, overwrite, dryRun, target, folder, project, studio, images)
 
 
 def mif_send_figma_to_phaser(nodes: list, scene: str = None, scale: float = None, place: bool = None) -> dict:
@@ -705,7 +736,7 @@ def construct_log_read(since: int = None, level: str = None, limit: int = None) 
 
 # ===================================================================================================== the packs
 _PREFIX = {"phaser": "phaser_", "playcanvas": "playcanvas_", "cocos": "cocos_", "figma": "figma_", "construct": "construct_"}
-_SENDS = {"figma": ["mif_send_figma_to_phaser", "mif_send_figma_to_playcanvas"]}
+_SENDS = {"figma": ["mif_send_figma_to_phaser", "mif_send_figma_to_playcanvas", "mif_send_figma_to_godot"]}
 TOOLS = {name: fn for name, fn in sorted(globals().items())
          if name.startswith(tuple(_PREFIX.values())) and callable(fn) and getattr(fn, "__module__", None) == __name__}
 for _n in _SENDS["figma"]:
@@ -730,15 +761,18 @@ _RUNTIME = {"phaser": " Scratch also lets runtime controls act on the person's g
 _TITLES = {"phaser": ("Phaser", "Drive a running Phaser 3.60+ or 4.x game through typed, read-back calls: scenes, the display "
                                 "list, objects, textures, cameras, arcade bodies, the loop (pause and step), input, the "
                                 "registry, the console and screenshots. Needs the mifbridge Vite plugin (tools/web-bridge/phaser)."),
-           "playcanvas": ("PlayCanvas", "Drive the PlayCanvas Editor (Editor API: entities, components, assets, materials, "
-                                        "uploads, selection, undo) or a page served from localhost running the engine (entities, glb and texture "
-                                        "loading, time scale, screenshots) through typed, read-back calls."),
+           "playcanvas": ("PlayCanvas", "Drive the PlayCanvas Editor (entities, components, script assets, materials, "
+                                        "uploads, selection, undo and viewport screenshots) or a page served from localhost "
+                                        "running the engine (entities, glb and texture loading, time scale, screenshots) "
+                                        "through typed, read-back calls."),
            "cocos": ("Cocos Creator", "Drive a Cocos Creator 3.8 editor through typed, read-back calls: the scene's nodes and "
-                                      "components (each scene edit one undo step), the asset database (create, import a glb or "
-                                      "fbx) and scene files (not undoable). Needs the mifbridge extension (tools/web-bridge/cocos)."),
+                                      "components (each scene edit one undo step), TypeScript component scripts, the asset "
+                                      "database and scene files (not undoable). Scene view capture is unsupported. "
+                                      "Needs the mifbridge extension (tools/web-bridge/cocos)."),
            "figma": ("Figma", "Read and edit a Figma file through the MifBridge plugin: nodes, design values, variables and "
                               "styles as tokens, export to files with a manifest, and send frames into a running Phaser or "
-                              "PlayCanvas game as textures with their size read back."),
+                              "PlayCanvas game as textures with their size read back, or build editable Godot, Unity "
+                              "UI Toolkit and Roblox UI with a count of mapped and skipped nodes."),
            "construct": ("Construct 3", "Read and edit the project open in the Construct 3 editor (the free guest edition "
                                         "works) through typed, read-back calls: object types, families, instances and their "
                                         "plugin properties, project files. No event writes and no instance delete (the "

@@ -69,6 +69,9 @@ class Gen3dOptions(TypedDict, total=False):
     uhd_texture: bool           # rodin
     gen_style_id: str           # sloyd
     t_pose: bool                # sloyd
+    workflow: str               # comfyui: the API-format graph to run
+    prompt_node: str            # comfyui
+    image_node: str             # comfyui
 
 
 @with_config(ConfigDict(extra="forbid"))
@@ -97,6 +100,8 @@ def _gate(tool, provider=None):
 
 
 def _usd(adapter, credits):
+    if adapter.local:
+        return 0.0
     return round(credits * adapter.usd_per_credit, 4) if adapter.usd_per_credit else None
 
 
@@ -119,7 +124,9 @@ def gen3d_status(balance: bool = False) -> dict:
     credits spent today against any daily limit, and the internal notes health. balance true also asks each enabled
     provider for its balance (a free read). Off by default: MIF_GEN3D_PROVIDERS names the providers to enable, each
     with its key in MIF_GEN3D_<NAME>_KEY_FILE (default %LOCALAPPDATA%/MifBridge/gen3d_<name>.key), its plan in
-    MIF_GEN3D_<NAME>_TIER (free or paid) and an optional MIF_GEN3D_<NAME>_DAILY_CREDITS ceiling."""
+    MIF_GEN3D_<NAME>_TIER (free or paid) and an optional MIF_GEN3D_<NAME>_DAILY_CREDITS ceiling. comfyui is the
+    person's own ComfyUI server: no key and no charge, at MIF_GEN3D_COMFYUI_URL (default http://127.0.0.1:8188), running
+    the workflow file options.workflow or MIF_GEN3D_COMFYUI_WORKFLOW names (saved with File > Export (API))."""
     off = _gate("gen3d_status")
     enabled = core.enabled_providers()
     jobs, lerr = ledger.jobs()
@@ -132,9 +139,11 @@ def gen3d_status(balance: bool = False) -> dict:
                "keyFound": key is not None, "tier": t, "licence": a.licence_for(t), "training": a.training,
                "modes": list(a.modes), "docs": a.docs, "readOn": a.read_on, "dailyLimit": core.daily_limit(name),
                "spentToday": ledger.spent_today(name, jobs), "resultExpiry": a.result_expiry}
+        if a.local:
+            row.update(a.server(), keyFile=None, keyNeeded=False, keyFound=False)
         if key is None:
             row["keyProblem"] = why
-        if balance and key is not None and name in enabled and off is None:
+        if balance and not a.local and key is not None and name in enabled and off is None:
             try:
                 row["balance"] = a.balance(key)
             except core.SendLost as exc:
@@ -207,6 +216,10 @@ def gen3d_estimate(provider: str, request: Gen3dRequest) -> dict:
     eid = "est_" + uuid.uuid4().hex[:16]
     _ESTIMATES[eid] = {"provider": a.name, "canon": canon, "imagePath": image_path, "imageSha": img_sha, "key": key,
                        "stages": stages, "credits": credits, "made": time.time()}
+    if a.local:
+        out.update(estimateId=eid, expiresInSeconds=int(ESTIMATE_TTL),
+                   confirmWith="gen3d_submit(estimate_id=%r, confirm=true) - no charge: %s" % (eid, stages[0]["what"]))
+        return out
     out.update(estimateId=eid, expiresInSeconds=int(ESTIMATE_TTL),
                confirmWith="gen3d_submit(estimate_id=%r, confirm=true) - PAID: %s credits%s across %d stage%s"
                            % (eid, credits, " (about $%s)" % out["usd"] if out["usd"] is not None else "",
@@ -239,6 +252,9 @@ def gen3d_submit(estimate_id: str, confirm: bool = False, retry_unknown: bool = 
         return _refuse("gen3d_submit: the estimate is older than 10 minutes; call gen3d_estimate again so the person "
                        "sees a current cost.")
     if confirm is not True:
+        if ADAPTERS[provider].local:
+            return _refuse("gen3d_submit starts the workflow on the person's own ComfyUI server; call again with confirm "
+                           "true.", estimate=est["stages"])
         return _refuse("gen3d_submit is a PAID call (%s credits). The person must have seen the estimate; call again "
                        "with confirm true." % est["credits"], estimate=est["stages"])
     a = ADAPTERS[provider]
@@ -273,6 +289,9 @@ def gen3d_submit(estimate_id: str, confirm: bool = False, retry_unknown: bool = 
             return _refuse("gen3d_submit: the image changed or went since the estimate (%s); estimate again."
                            % (err or "its sha256 differs"))
         image = (data, ctype)
+    why = a.ready(est["canon"])
+    if why:
+        return _refuse("gen3d_submit: %s." % why, refusedRule="server-not-ready")
     _ESTIMATES.pop(estimate_id, None)
     job = ledger.new_job_id()
     t = core.tier(provider)
@@ -666,7 +685,8 @@ for _n, _f in TOOLS.items():
 
 PACK = {
     "title": "Cloud 3D generation",
-    "description": "Generate a model with a cloud 3D generation service on the person's own key, then make it "
+    "description": "Generate a model with a cloud 3D generation service on the person's own key, or with a "
+                   "ComfyUI server on their own machine (no key, no charge), then make it "
                    "game-ready in Blender. Off unless MIF_GEN3D_PROVIDERS names a provider; every paid call needs an "
                    "estimate the person has seen and confirm true.",
     "backend": "gen3d",

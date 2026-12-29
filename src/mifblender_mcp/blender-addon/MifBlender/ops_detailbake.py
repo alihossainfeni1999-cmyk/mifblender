@@ -24,6 +24,7 @@ import time
 
 import bpy
 
+from .ops_common import own_layers
 from .ops_common import (set_data_colorspace, MifOpError, remove_objects, caller_deadline, check_output_path, check_writable_dir, finite_float, get_object,
                          reject_unknown, take, take_bool, take_float, take_int)
 
@@ -269,7 +270,7 @@ def _subdivided_copy(low, levels, name):
     """The low's own object (transform, vertex groups, deform modifiers) with its mesh replaced by a Catmull-Clark
     subdivision `levels` deep - Blender's Subdivision Surface, evaluated and kept as new mesh data."""
     tmp = low.copy()
-    tmp.data = low.data.copy()
+    tmp.data = own_layers(low.data.copy())
     for c in low.users_collection:
         c.objects.link(tmp)
     try:
@@ -282,7 +283,7 @@ def _subdivided_copy(low, levels, name):
         dg = bpy.context.evaluated_depsgraph_get()
         dg.update()
         ev = tmp.evaluated_get(dg)
-        dense = bpy.data.meshes.new_from_object(ev, preserve_all_data_layers=True, depsgraph=dg)
+        dense = own_layers(bpy.data.meshes.new_from_object(ev, preserve_all_data_layers=True, depsgraph=dg))
     finally:
         old = tmp.data
         remove_objects([tmp])
@@ -414,7 +415,7 @@ def _make_cage(low, distance, name):
     """The low's own topology pushed out along its vertex normals by distance (world) - what bake_texture's cage
     takes. Same object data layout and deform modifiers, so it follows the low through an armature."""
     cage = low.copy()
-    cage.data = low.data.copy()
+    cage.data = own_layers(low.data.copy())
     cage.data.name = name
     cage.name = name
     for c in low.users_collection:

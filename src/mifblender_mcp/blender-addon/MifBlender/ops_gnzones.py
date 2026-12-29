@@ -1161,6 +1161,8 @@ def _time(tmp, repeat):
         tmp.update_tag(refresh={"DATA"})
         t0 = time.perf_counter()
         dg.update()
+        if tmp.type == "MESH":
+            len(tmp.evaluated_get(dg).data.vertices)     # a Subdivision after the nodes runs on this read
         times.append((time.perf_counter() - t0) * 1000.0)
     ev = tmp.evaluated_get(dg)
     counts = {"vertices": 0, "faces": 0}

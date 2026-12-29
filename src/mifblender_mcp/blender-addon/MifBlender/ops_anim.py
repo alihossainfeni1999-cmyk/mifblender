@@ -1446,12 +1446,16 @@ def op_evaluate_at_frame(params):
       dataPaths (list[str])         extra properties to read at each frame, evaluated. The world
                                     matrix is always reported.
 
+      bounds (bool)                 true adds each sample's world box of the evaluated geometry (min, max, size,
+                                    vertices), and shapeChangedAcrossFrames: an Alembic or USD cache, a cloth, a shape
+                                    key moves the vertices and leaves the matrix where it was.
+
     THE SCENE FRAME IS RESTORED and the restoration is ASSERTED, not assumed - this op moves
     frame_current to sample, and leaving somebody's scene on frame 47 because a read had a side
     effect is exactly the kind of quiet damage this codebase refuses.
     """
     reject_unknown(params, {"object", "name", "frames", "frame", "dataPaths", "paths", "allowSimulation", "bones",
-                            "point"}, "evaluate_at_frame")
+                            "point", "bounds"}, "evaluate_at_frame")
     obj = get_object(take(params, "object", "name", required=True))
     # BONES IN WORLD SPACE (2026-10-05): a pose bone's head or tail through the evaluated armature's world matrix -
     # what a motion path draws - so a hand's arc and spacing need no matrix arithmetic of the caller's own.
@@ -1494,6 +1498,9 @@ def op_evaluate_at_frame(params):
     if paths is not None and not isinstance(paths, (list, tuple)):
         raise MifOpError("'dataPaths' must be a list of property paths. NOTHING was read.")
     paths = [str(p) for p in (paths or [])]
+    want_bounds = take_bool(params, "bounds", default=False)
+    if want_bounds and obj.type not in ("MESH", "CURVE", "SURFACE", "FONT", "META"):
+        raise MifOpError("bounds are read off geometry; '%s' is a %s. NOTHING was read." % (obj.name, obj.type))
 
     sc = bpy.context.scene
     started_on = sc.frame_current
@@ -1520,6 +1527,16 @@ def op_evaluate_at_frame(params):
                 "rotationEuler": rnd(list(mw.to_euler())),
                 "scale": rnd(list(mw.to_scale())),
             }
+            if want_bounds:
+                from .ops_sceneaudit import world_points            # noqa: PLC0415
+                pts, _src = world_points(obj, dg)
+                if _src == "geometry":
+                    lo = [min(p[k] for p in pts) for k in range(3)]
+                    hi = [max(p[k] for p in pts) for k in range(3)]
+                    row["bounds"] = {"min": rnd(lo), "max": rnd(hi), "size": rnd([b - a for a, b in zip(lo, hi)]),
+                                     "vertices": len(pts)}
+                else:
+                    row["bounds"] = None            # nothing drawn at this frame
             if bone_names:
                 row["bones"] = {b: rnd(list(mw @ getattr(ev.pose.bones[b], point.lower()))) for b in bone_names}
             if paths:
@@ -1611,6 +1628,8 @@ def op_evaluate_at_frame(params):
     # its world position; a child of a keyed parent, a COPY_LOCATION target and a baked rigid body keep the channel
     # at rest while matrix_world moves (the body's world z 4.0 -> 0.94 -> -0.40, its channel 4.0 throughout). That
     # is Blender's channel, correctly read, so it is not replaced - the difference is named instead.
+    if want_bounds:
+        out["shapeChangedAcrossFrames"] = any(s["bounds"] != samples[0]["bounds"] for s in samples)
     if bone_names:
         # SPACING: the world distance each bone's point travelled since the previous sample - what the gaps between a
         # motion path's dots show. Read through the depsgraph frame by frame (boneMethod), never from curves alone.

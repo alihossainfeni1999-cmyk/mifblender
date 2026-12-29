@@ -138,8 +138,10 @@ _GP_PDF_FLAKY_NOTE = (" Blender's Grease Pencil PDF exporter from 5.0 reports su
 # dropped, because "I exported an animation" and "I exported frame 1" look identical afterwards.
 _ANIMATED = {".abc", ".usd", ".usda", ".usdc", ".usdz", ".glb", ".gltf"}
 
-_FRAME_KWARG = {".abc": ("start", "end"), ".usd": ("start", "end"), ".usda": ("start", "end"),
-                ".usdc": ("start", "end"), ".usdz": ("start", "end")}
+_FRAME_KWARG = {".abc": ("start", "end")}
+# USD TAKES THE SCENE'S RANGE, AND ONLY WITH export_animation ON (2026-12-25): it was listed above with start and end, which
+# wm.usd_export has never had, so every USD export with a frame range was refused as version drift.
+_USD_EXTS = (".usd", ".usda", ".usdc", ".usdz")
 
 # =============================================================================
 # WHAT THE FILE DOES NOT CARRY, BY OBJECT TYPE
@@ -626,6 +628,72 @@ def _godot_suffix(name, table):
     return None
 
 
+def _box_in(objs, frame):
+    """(lo, hi) of some objects' evaluated bounding boxes in `frame`'s own space, world lengths kept."""
+    from mathutils import Vector                                    # noqa: PLC0415
+    loc, rot, _scale = frame.matrix_world.decompose()
+    inv = rot.to_matrix().transposed()
+    dg = bpy.context.evaluated_depsgraph_get()
+    pts = [inv @ (o.matrix_world @ Vector(c) - loc) for o in objs for c in o.evaluated_get(dg).bound_box]
+    return [min(p[i] for p in pts) for i in range(3)], [max(p[i] for p in pts) for i in range(3)]
+
+
+def _godot_drive(hints):
+    """What a -wheel and a -vehicle name do NOT carry into Godot (2026-12-08): each wheel's measured radius beside the
+    0.5 its importer gives every VehicleWheel3D, and which way a body's front is written against the way Godot drives.
+
+    MEASURED in a headless Godot 4.3 import: a 0.268 m wheel read back wheel_radius 0.5 with use_as_traction and
+    use_as_steering off - glTF has no field for any of them. The front of a mesh cannot be read off its shape, so the
+    answer states the rule: the exporter writes Blender's -Y as glTF's +Z, and a VehicleBody3D drives along +Z."""
+    out = {}
+    wheels = [bpy.data.objects[h["object"]] for h in hints if h["hint"] == "wheel"]
+    bodies = [bpy.data.objects[h["object"]] for h in hints if h["hint"] == "vehicle"]
+    if wheels:
+        rows = []
+        for o in wheels:
+            lo, hi = _box_in([o], o)
+            size = [hi[i] - lo[i] for i in range(3)]
+            axle = min(range(3), key=lambda i: size[i])            # a tyre is thinnest along its axle
+            round_ = [size[i] for i in range(3) if i != axle]
+            world = o.matrix_world.to_3x3().col[axle].normalized()
+            across = max(range(3), key=lambda i: abs(world[i]))
+            row = {"object": o.name, "radius": round(max(round_) / 2.0, 4), "width": round(size[axle], 4),
+                   "axle": "XYZ"[across]}
+            if max(round_) > 0 and abs(round_[0] - round_[1]) > 0.05 * max(round_):
+                row["note"] = "not round: %g by %g across - the radius is half the larger" % (round(round_[0], 4),
+                                                                                             round(round_[1], 4))
+            elif across != 0:
+                row["note"] = "its axle runs along Blender %s; a wheel of a car that faces -Y turns about X" % "XYZ"[across]
+            rows.append(row)
+        out["wheels"] = rows
+        out["wheelsNote"] = ("Godot imports each as a VehicleWheel3D with wheel_radius 0.5, use_as_traction false and "
+                             "use_as_steering false whatever its size: glTF carries none of the three. Set wheel_radius to "
+                             "the radius here, and traction and steering on the wheels that have them, in Godot.")
+    if bodies:
+        rows = []
+        for o in bodies:
+            lo, hi = _box_in([o], o)
+            row = {"object": o.name}
+            y = o.matrix_world.to_3x3().col[1].normalized()
+            front = -y                                              # the side Blender calls Front: the object's own -Y
+            axis = max(range(3), key=lambda i: abs(front[i]))
+            row["frontAxisInBlender"] = ("+" if front[axis] > 0 else "-") + "XYZ"[axis]
+            # glTF: x = X, y = Z, z = -Y
+            row["frontAxisInGodot"] = {0: "+X" if front[0] > 0 else "-X", 1: "-Z" if front[1] > 0 else "+Z",
+                                       2: "+Y" if front[2] > 0 else "-Y"}[axis]
+            row["drivesForward"] = row["frontAxisInGodot"] == "+Z"
+            row["longestSide"] = "XYZ"[max(range(3), key=lambda i: hi[i] - lo[i])]
+            if row["longestSide"] == "X":
+                row["note"] = ("it is longest along its own X, so its nose is probably on X, and it would drive sideways: "
+                               "turn the mesh until the nose looks along -Y")
+            rows.append(row)
+        out["vehicles"] = rows
+        out["vehiclesNote"] = ("a VehicleBody3D drives along +Z, which is Blender's -Y after a glTF export, so a body built "
+                               "with its nose toward -Y (Front view) drives forward. frontAxis is where the object's own "
+                               "-Y side points; a nose modelled on another side is not seen from here.")
+    return out
+
+
 def _godot_hints(objs):
     """What Godot's importer will do with each name in scope: node hints, hints on a type they do not apply to, material
     hints and the actions it will loop (a name that starts or ends with loop or cycle, no separator needed)."""
@@ -646,10 +714,16 @@ def _godot_hints(objs):
                     mats[m.name] = {"material": m.name, "hint": mrow[0], "meaning": mrow[1]}
     loops = sorted(a.name for a in bpy.data.actions
                    if a.name.lower().startswith(("loop", "cycle")) or a.name.lower().endswith(("loop", "cycle")))
+    drive = _godot_drive(hints)
     return {"nodeHints": hints, "hintsIgnored": ignored, "materialHints": [mats[k] for k in sorted(mats)],
-            "loopingActions": loops, "hintCount": len(hints),
+            "loopingActions": loops, "hintCount": len(hints), **drive,
             "note": "Godot reads a name suffix after -, _ or $ in any case (Wall_col is a collider) and removes it from "
                     "the node's name; rename an object whose suffix is not meant as one"}
+
+
+def _block_out_row(objs):
+    from .ops_mesh import block_out_row                                   # noqa: PLC0415
+    return block_out_row(objs)
 
 
 def op_export_scene(params):
@@ -859,6 +933,8 @@ def op_export_scene(params):
             applied_range = [int(start if start is not None else bpy.context.scene.frame_start),
                              int(end if end is not None else bpy.context.scene.frame_end)]
             range_route = "the scene's frame range, set for the call and restored after it"
+            if ext in _USD_EXTS:
+                kwargs["export_animation"] = True
     if ext in (".glb", ".gltf") and params.get("animation") is not None:
         kwargs["export_animations"] = take_bool(params, "animation", default=True)
     included = set()
@@ -955,7 +1031,7 @@ def op_export_scene(params):
                                  "the export and restores them after. NOTHING was written."
                                  % "; ".join("%s: %s" % (", ".join(r["objects"]), r["why"]) for r in hidden_rows))
             bpy.context.view_layer.objects.active = next(o for o in targets if o.name in layer and o.select_get())
-        if ext in (".glb", ".gltf") and applied_range is not None:
+        if ext not in _FRAME_KWARG and applied_range is not None:
             scene.frame_start, scene.frame_end = applied_range
         mod, _, opname = dotted.partition(".")
         try:
@@ -1030,6 +1106,7 @@ def op_export_scene(params):
     return dict({
         **({"godot": _godot_hints(in_scope)} if profile == "godot" else {}),
         **({"addonEnabledForSession": addon_enabled} if addon_enabled else {}),
+        **_block_out_row(written_objs),
         "ok": True,
         "profile": profile,
         "file": path,
@@ -1312,6 +1389,7 @@ def op_import_scene(params):
         except Exception:                                       # noqa: BLE001 - resolve_importer names the miss
             pass
     dotted, label = resolve_importer(ext)
+    range_was = [bpy.context.scene.frame_start, bpy.context.scene.frame_end]
     if svg_as == "GREASE_PENCIL":
         dotted = next((d for d in _SVG_GP_IMPORTERS if _op_exists(d)), None)
         if dotted is None:
@@ -1416,6 +1494,10 @@ def op_import_scene(params):
     by_type = {}
     for obj in created:
         by_type[obj.type] = by_type.get(obj.type, 0) + 1
+    # The Alembic and USD importers set the scene's frame range to the file's: said, since the caller did not ask for it.
+    range_now = [bpy.context.scene.frame_start, bpy.context.scene.frame_end]
+    if range_now != range_was:
+        extra["sceneFrameRange"] = {"before": range_was, "after": range_now}
     return {
         **extra,
         "ok": True,

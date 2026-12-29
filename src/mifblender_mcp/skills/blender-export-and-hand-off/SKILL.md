@@ -35,10 +35,11 @@ Before you use a pack's tools for the first time, read that pack's traps in `TRA
 
 Call any of them with `mif_call('<tool>', {...})`, or find more with `find_tools('<words>')`. No pack needs enabling first: `mif_enable_pack` only adds a pack's tools to your own list, which rewrites the cached prompt on the next request.
 
-### Blender: Engine Hand-off Checks (`blender_engine_checks`, 9 tools)
+### Blender: Engine Hand-off Checks (`blender_engine_checks`, 10 tools)
 
 - `bl_action_json`: Write the Blender action animating an object
 - `bl_anim_clip_split`: Split one Blender action into named clips, each a trimmed copy with its own ...
+- `bl_coplanar_overlaps`: Find faces that z-fight before a mesh goes to Unreal
 - `bl_gltf_validate`: Check a .gltf or .glb file against glTF 2.0 rules
 - `bl_io_roundtrip_check`: Export Blender objects, import the file back and compare size, triangles, UVs ...
 - `bl_layout_json`: Write placed Blender objects
@@ -47,9 +48,10 @@ Call any of them with `mif_call('<tool>', {...})`, or find more with `find_tools
 - `bl_unity_humanoid_check`: Check a Blender armature against Unity's Humanoid avatar
 - `bl_usd_stage_report`: Read a USD stage without importing it
 
-### Blender: Modifier, LOD & Collision Audits (`blender_asset_audits`, 3 tools)
+### Blender: Modifier, LOD & Collision Audits (`blender_asset_audits`, 4 tools)
 
 - `bl_collision_hull_check`: Check Blender UCX_/UBX_/USP_/UCP_ collision meshes
+- `bl_kit_audit`: Audit a kit piece's own parts before upload
 - `bl_lod_chain_report`: Report each Blender LOD chain
 - `bl_modifier_order_audit`: Find Blender modifier stacks whose order changes the result
 
@@ -77,13 +79,12 @@ Call any of them with `mif_call('<tool>', {...})`, or find more with `find_tools
 - `bl_transfer_mesh_data`: Copy UVs, colors, custom normals, edge and face flags, face sets or named ...
 - `bl_vse_export_edl`: Write a Blender sequencer cut as a CMX 3600 EDL
 
-### Blender: Export & Hand-off (`blender_handoff`, 32 tools)
+### Blender: Export & Hand-off (`blender_handoff`, 30 tools)
 
 - `bl_bake_pivot_painter`: Bake a Blender model's elements
 - `bl_bake_texture_set`: Bake a Blender mesh's maps in one job, out of process
 - `bl_bake_vertex_animation`: Bake a deforming Blender mesh
 - `bl_bone_hit_targets`: Sample hit targets on a skinned mesh along its bones
-- `bl_coplanar_overlaps`: Find faces that z-fight before a mesh goes to Unreal
 - `bl_export_actions`: Export each action of a Blender armature to its OWN FBX
 - `bl_export_camera`: Export an animated Blender camera to FBX in Unreal's axes with its lens ...
 - `bl_export_groom`: Export Blender hair
@@ -92,10 +93,9 @@ Call any of them with `mif_call('<tool>', {...})`, or find more with `find_tools
 - `bl_export_mirrored_side`: Export a part and its mirrored other side for Roblox
 - `bl_export_scene`: Write glTF/GLB, OBJ, USD/USDA/USDC/USDZ, Alembic, STL, PLY, 3MF or X3D
 - `bl_export_vertex_positions`: Write a Blender mesh's vertex positions
-- `bl_game_ready_on_build`: Session switch for the closing step of a build
+- `bl_game_ready_on_build`: Session switch
 - `bl_hair_to_cards`: Turn Blender hair
 - `bl_heightmap_from_mesh`: Ray-cast a Blender terrain mesh straight down on a grid and write a 16-bit .r16 ...
-- `bl_kit_audit`: Audit a kit piece's own parts before upload
 - `bl_kit_preview`: Render a Roblox kit placed on a grey-box part list offline, before anything is ...
 - `bl_material_from_maps`: Wire a Blender material's Principled inputs from texture files, each map given ...
 - `bl_mesh_from_heightmap`: Build a Blender grid mesh from a 16-bit heightmap
@@ -105,7 +105,7 @@ Call any of them with `mif_call('<tool>', {...})`, or find more with `find_tools
 - `bl_roblox_fit_check`: Check rigid accessories and held tools on a measured stand-in `R15` offline
 - `bl_roblox_kit_check`: Check a Roblox part kit
 - `bl_roblox_pbr_bake`: Bake a Blender mesh its own Roblox PBR set in one call
-- `bl_roblox_preflight`: Check a Blender mesh against Roblox's mesh limits before export and upload ...
+- `bl_roblox_preflight`: Check a mesh, or objects
 - `bl_roblox_ugc_check`: Check a Blender mesh against Roblox's own avatar-item rules for asset_type
 - `bl_set_collection_exporter`: Blender 4.2+ collection exporters kept in the .blend
 - `bl_uefn_check`: Judge Blender meshes, static or skinned, against UEFN's published limits, each ...

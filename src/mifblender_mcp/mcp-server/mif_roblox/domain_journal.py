@@ -173,6 +173,8 @@ def note(op, args, out):
             row = _row(op, args, out, unknown)
             rows = [dict(base, **row)] if row is not None else []
         _add(rows)
+        if T and rows:
+            T._suite_mark(writes=rows)
     except Exception:  # noqa: BLE001 - the record is a view: it never fails a call
         pass
 

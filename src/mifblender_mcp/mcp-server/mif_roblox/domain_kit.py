@@ -1037,11 +1037,8 @@ def _pid_alive(pid):
         ctypes.windll.kernel32.GetExitCodeProcess(h, ctypes.byref(code))
         ctypes.windll.kernel32.CloseHandle(h)
         return code.value == 259                                      # STILL_ACTIVE
-    try:
-        os.kill(pid, 0)
-        return True
-    except OSError:
-        return False
+    import mif_childproc
+    return mif_childproc.alive(pid)
 
 
 LOCK_TAKING_SECONDS = 10.0   # an empty or unreadable lock this young is a run between creating it and writing it

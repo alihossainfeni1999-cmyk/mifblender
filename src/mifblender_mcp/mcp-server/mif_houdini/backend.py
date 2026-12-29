@@ -73,6 +73,62 @@ def load_table(path=None):
 TABLE = load_table()
 
 
+def catalog_dir():
+    return os.environ.get("MIF_HOUDINI_CATALOG_DIR") or os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                                                    "catalogs")
+
+
+def catalog_path(version):
+    if not isinstance(version, str) or not re.fullmatch(r"[0-9]+(?:\.[0-9]+){1,3}", version):
+        return None
+    return os.path.join(catalog_dir(), "houdini-%s.json" % version)
+
+
+def catalog_describe(category, name, failure):
+    """Use an exact version when selected. Without a selection only a single catalogue is unambiguous."""
+    if failure.get("editorState") != "noInstance" or _PIN["pid"] or failure.get("pid"):
+        return failure
+    version = (os.environ.get("MIF_HOUDINI_VERSION") or "").strip()
+    try:
+        if not version:
+            versions = [f[8:-5] for f in os.listdir(catalog_dir())
+                        if f.startswith("houdini-") and f.endswith(".json") and catalog_path(f[8:-5])]
+            if not versions:
+                return failure
+            if len(versions) != 1:
+                return dict(failure, catalogVersions=sorted(versions),
+                            error="Several catalogues are available. Set MIF_HOUDINI_VERSION to one of %s"
+                                  % ", ".join(sorted(versions)))
+            version = versions[0]
+        path = catalog_path(version)
+        if not path:
+            return failure
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        if not isinstance(data, dict) or data.get("houdini") != version or not isinstance(data.get("types"), dict):
+            return failure
+        types = data["types"]
+        if not all(isinstance(rows, dict) for rows in types.values()):
+            return failure
+        counts = {c: len(rows) for c, rows in types.items()}
+        total = sum(counts.values())
+        if not total or counts != data.get("counts") or total != data.get("total"):
+            return failure
+        source = {"source": "catalogue", "houdini": version, "counts": counts, "total": total}
+        row = types.get(category, {}).get(name)
+        if row is None:
+            return dict(source, ok=False, ran=False,
+                        error="No %s/%s in the Houdini %s catalogue. Check the category and type or regenerate it"
+                              % (category, name, version))
+        if not isinstance(row, dict) or row.get("category") != category or row.get("type") != name \
+                or not isinstance(row.get("parms"), list) or not all(
+                    k in row for k in ("label", "minInputs", "maxInputs", "isDigitalAsset")):
+            return failure
+        return dict(row, ok=True, **source)
+    except (OSError, ValueError, TypeError):
+        return failure
+
+
 # ---------------------------------------------------------------------------------------------------------------------
 # Processes. Ownership is a measurement: a pid in a registry row is a claim until the process table agrees.
 # ---------------------------------------------------------------------------------------------------------------------
@@ -98,11 +154,8 @@ def pid_alive(pid):
         k.CloseHandle.argtypes = [ctypes.c_void_p]
         k.CloseHandle(h)
         return bool(ok) and code.value == 259    # STILL_ACTIVE
-    try:
-        os.kill(pid, 0)
-        return True
-    except (OSError, ValueError):
-        return False
+    import mif_childproc
+    return mif_childproc.alive(pid)
 
 
 def pid_image(pid):

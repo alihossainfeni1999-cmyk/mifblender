@@ -733,6 +733,10 @@ def op_memory_report(params):
     loaded - 4 bytes a pixel for a byte image, 4 a channel for a float one - and packedBytes the file packed in the
     .blend; a mesh's attributeBytes counts every attribute Blender lists (domain size x the data type's size) and
     shapeKeyBytes 12 bytes a vertex a key. Nothing is loaded to be measured: an image not in memory counts 0.
+    THE SESSION (2026-12-25): workingSetMB and privateMB with their peaks since Blender started, and vramDedicatedMB and
+    vramSharedMB, this process's graphics memory now - Unreal's memory_report {stats} answers the same names. Working set
+    and private bytes differ by far, so a budget says which one it means. A figure this system does not keep is named in
+    notMeasured with the reason; file and scenes say what the figures belong to, and a peak also holds what was open before.
     """
     from . import childproc                                         # noqa: PLC0415
     reject_unknown(params, MEMORY_REPORT_PARAMS, "memory_report")
@@ -778,6 +782,23 @@ def op_memory_report(params):
         out["accountedNote"] = ("images and mesh attributes come to %.1f%% of Blender's own total; the rest is "
                                 "evaluated copies (modifiers, the depsgraph), GPU staging, undo, caches and Blender "
                                 "itself" % (100.0 * out["accountedShare"]))
+    held, why = childproc.process_memory(os.getpid())
+    in_mb = lambda b: round(b / _MIB, 1)                             # noqa: E731
+    out.update({k + "MB": in_mb(v) for k, v in held.items() if v is not None})
+    vram, no_vram = childproc.graphics_memory(os.getpid())
+    if vram is not None:
+        out["vramDedicatedMB"], out["vramAdapters"] = in_mb(vram["dedicated"]), vram["adapters"]
+        out["sources"]["vramDedicatedMB"] = vram["source"]
+        if vram["shared"] is not None:
+            out["vramSharedMB"] = in_mb(vram["shared"])
+        else:
+            why["vramShared"] = "%s keeps no figure of shared memory" % vram["source"]
+    else:
+        out["vramNotMeasured"] = no_vram
+    if why:
+        out["notMeasured"] = {k + "MB": v for k, v in sorted(why.items())}
+    out["file"] = bpy.data.filepath or None
+    out["scenes"] = sorted(s.name for s in bpy.data.scenes)
     if undo is None:
         out["undoNote"] = "this build (%s) has no bpy.app.memory_usage_undo" % bpy.app.version_string
     return out
@@ -811,6 +832,10 @@ def op_performance_profile(params):
     An object is timed by tagging it for a full update (its data too, so its modifier stack runs again) and timing
     the depsgraph's update: what an edit to it costs, everything that depends on it included. Wall-clock milliseconds
     in this Blender on this machine (time.perf_counter) - a ranking and an order of size, not a benchmark.
+    Each listed object's modifierTimes says what each modifier in its stack took in the same updates, slowest first {name,
+    type, ms, share of the object's time}, read off the evaluated modifier's own execution_time; outsideModifiersMs is the
+    rest (the mesh copied, a last subdivision made on the first read, whatever depends on the object). No modifier is
+    switched off to find out.
     """
     from .ops_common import simulation_guard                        # noqa: PLC0415
     reject_unknown(params, PERFORMANCE_PROFILE_PARAMS, "performance_profile", notes={
@@ -855,6 +880,7 @@ def op_performance_profile(params):
     for o in objs:
         refresh = {"OBJECT", "DATA"} if o.type in _GEOMETRY else {"OBJECT"}
         times = []
+        spent = {}
         for _ in range(repeats):
             o.update_tag(refresh=refresh)
             t0 = time.perf_counter()
@@ -865,8 +891,21 @@ def op_performance_profile(params):
                 # 1.1 ms with the read). One read of the evaluated mesh puts that in the time.
                 len(o.evaluated_get(dg).data.vertices)
             times.append((time.perf_counter() - t0) * 1000.0)
+            for m in getattr(o.evaluated_get(dg), "modifiers", ()) or ():
+                if hasattr(m, "execution_time"):
+                    spent.setdefault((m.name, m.type), []).append(m.execution_time * 1000.0)
         rows.append({"object": o.name, "type": o.type, "modifiers": len(getattr(o, "modifiers", ()) or ()),
                      "medianMs": round(_median(times), 4), "maxMs": round(max(times), 4)})
+        if spent:
+            # EACH MODIFIER'S SHARE (found 2026-11-29: an object's time was its whole stack, and which modifier cost it needed
+            # each switched off in turn). Blender times every modifier itself as it evaluates.
+            whole = max(rows[-1]["medianMs"], 1e-9)
+            per = [{"name": k[0], "type": k[1], "ms": round(_median(v), 4), "share": round(min(1.0, _median(v) / whole), 4)}
+                   for k, v in spent.items()]
+            rows[-1]["modifierTimes"] = sorted(per, key=lambda r: (-r["ms"], r["name"]))
+            rows[-1]["outsideModifiersMs"] = round(max(0.0, whole - sum(r["ms"] for r in per)), 4)
+        elif rows[-1]["modifiers"]:
+            rows[-1]["modifierTimes"] = None               # this build's modifiers have no execution_time
     objects_ms = (time.perf_counter() - t_all) * 1000.0
     out = {"objectCount": len(rows), "repeats": repeats,
            "slowest": sorted(rows, key=lambda r: (-r["medianMs"], r["object"]))[:top],
@@ -1238,7 +1277,7 @@ def op_capture_views(params):
     hi = Vector([max(c[i] for c in corners) for i in range(3)])
     centre = (lo + hi) * 0.5
     radius = max((hi - lo).length * 0.5, 1e-4)
-    shots = []
+    shots, drawn = [], {}
     for v in views:
         rot = Euler([a * 3.141592653589793 / 180.0 for a in _VIEW_ROTATION[v]], "XYZ")
         m = rot.to_matrix()
@@ -1266,11 +1305,12 @@ def op_capture_views(params):
             shots.append({"view": v, "file": paths[v], "size": _png_size(paths[v]),
                           "bytes": os.path.getsize(paths[v]) if os.path.isfile(paths[v]) else None,
                           "orthoScale": round(scale, 6), "cameraLocation": rnd(list(cam.location)),
-                          "route": r.get("route")})
+                          "route": r.get("route"), "seconds": r.get("seconds")})
+            drawn = {"device": r.get("device"), "samples": r.get("samples"), "engine": r.get("engine")}
         finally:
             remove_objects([cam])
             bpy.data.cameras.remove(cam_data)
-    return {"views": shots, "objects": [o.name for o in objs][:200], "objectCount": len(objs), "folder": d,
+    return {"views": shots, **drawn, "objects": [o.name for o in objs][:200], "objectCount": len(objs), "folder": d,
             "subjectBounds": {"min": rnd(list(lo)), "max": rnd(list(hi)), "size": rnd(list(hi - lo))},
             "resolution": res, "margin": margin,
             "note": "each view through a temporary orthographic camera, removed after; other objects in the frame "

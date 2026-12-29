@@ -86,6 +86,63 @@ def judge(el, measured):
     return ("overflow" if over > 0.5 else "fits"), round(over, 1)
 
 
+def _text_rows(paths, rich=False):
+    from mif_roblox import domain_geo as DG
+    props = ["Text", "TextSize", "Font", "FontFace", "TextWrapped", "TextScaled", "AbsoluteSize"]
+    if rich:
+        props.append("RichText")
+    return DG._many([{"target": list(p)} for p in paths], props=props)
+
+
+def _measure_text(vals, text, translated=False):
+    """Measure without changing the element. Wrapped text is judged by height at its own width."""
+    def val(k):
+        try:
+            return V.decode(vals.get(k))
+        except Exception:  # noqa: BLE001 - an undecodable value reads as missing
+            return None
+
+    el = {"textSize": val("TextSize"), "textWrapped": bool(val("TextWrapped")),
+          "textScaled": bool(val("TextScaled")), "absoluteSize": _vec(vals.get("AbsoluteSize"))}
+    box = el["absoluteSize"]
+    measured, why = None, None
+    if el["textScaled"]:
+        why = "TextScaled changes the text size to fit the box"
+    elif translated and (val("RichText") or re.search(r"</?[A-Za-z][^>]*>", text)):
+        why = "RichText needs a layout that accounts for its formatting"
+    elif not box or len(box) != 2 or min(box) <= 0:
+        why = "the box has no usable AbsoluteSize yet, open the GUI in Studio and try again"
+    elif not el["textSize"]:
+        why = "the element's TextSize could not be read"
+    else:
+        kw = {"text": text, "size": float(el["textSize"])}
+        if el["textWrapped"]:
+            kw["width"] = box[0]
+        font = val("Font")
+        fname = str(font).rsplit(".", 1)[-1] if font is not None else None
+        ff = val("FontFace")
+        if fname and fname != "Unknown":
+            kw["legacy_font"] = fname
+        elif isinstance(ff, dict) and ff.get("family"):
+            kw["font"] = {k: ff[k] for k in ("family", "weight", "style") if ff.get(k) is not None}
+        else:
+            why = "the element's font could not be read"
+        if why is None:
+            m = _T().rbx_text_measure(**kw)
+            if m.get("ok"):
+                measured = _vec(m.get("bounds") or m.get("size") or m.get("textBounds"))
+            if not measured or len(measured) != 2:
+                measured = None
+                why = m.get("error") or "rbx_text_measure answered no size"
+    state, over = judge(el, measured)
+    if translated and state == "scaled":
+        state = "unmeasured"
+    el.update(state=state, measured=measured, over=over)
+    if why and state == "unmeasured":
+        el["why"] = why
+    return el
+
+
 @_tool
 def rbx_loc_pseudo(root: Any = "StarterGui", expansion: float = 0.4, limit: int = 300) -> dict:
     "Roblox Studio: will this game's UI hold its text once translated? For every TextLabel, TextButton and TextBox under root (default StarterGui; at most limit, 1-300) with non-empty Text, the text is pseudo-localized - letters accented (Roblox's fonts must carry them), longer by expansion (0-1, default 0.4: German and Finnish run 30-40% longer than English) with ~ padding, and bracketed [! !] so a cut end shows; rich-text tags, {placeholders}, %s and \\n are kept as they are - and measured through rbx_text_measure with the element's own Font (or FontFace when Font is Unknown), TextSize, and its AbsoluteSize.X as the wrap width when TextWrapped is true. Each element's result: overflow (the pseudo text is wider, or with wrapping taller, than the element's AbsoluteSize; over says by how many pixels), fits, scaled (TextScaled true: it shrinks to fit, so it never overflows but may become too small to read - listed for a look) or unmeasured (no size yet, or the measure failed, with why). overflow lists the ones that would be cut, worst first, each with path, text, pseudo, measured, absoluteSize and over. A UI read in edit mode has the sizes Studio lays it out at in the current viewport; rbx_device_sim sizes it to a phone first. Nothing is written: the pseudo text is measured, never set. ok false when any element overflows; a root with no text element fails."
@@ -113,54 +170,20 @@ def rbx_loc_pseudo(root: Any = "StarterGui", expansion: float = 0.4, limit: int 
     if not els:
         return {"ok": False, "ran": True, "error": "no TextLabel, TextButton or TextBox under %s: nothing measured, "
                                                      "which is not a pass" % V.join_path(parts)}
-    from mif_roblox import domain_geo as DG
-    props = ["Text", "TextSize", "Font", "FontFace", "TextWrapped", "TextScaled", "AbsoluteSize"]
-    rows, _r = DG._many([{"target": list(p)} for p in els], props=props)
+    rows, _r = _text_rows(els)
     if rows is None:
         return {"ok": False, "ran": True, "error": "the text elements' properties could not be read (read_many)"}
     results, measured_n = [], 0
     for p, r in zip(els, rows):
         vals = r.get("values") or {} if isinstance(r, dict) else {}
-
-        def val(k):
-            v = vals.get(k)
-            try:
-                return V.decode(v) if isinstance(v, dict) and "$t" in v else v
-            except Exception:  # noqa: BLE001 - an undecodable value reads as missing
-                return None
-        text = val("Text")
+        text = V.decode(vals.get("Text"))
         if not isinstance(text, str) or not text.strip():
             continue
-        el = {"path": V.join_path(p), "text": text[:200], "pseudo": pseudo(text, expansion)[:300],
-              "textSize": val("TextSize"), "textWrapped": bool(val("TextWrapped")), "textScaled": bool(val("TextScaled")),
-              "absoluteSize": _vec(vals.get("AbsoluteSize"))}
-        font = val("Font")
-        fname = str(font).rsplit(".", 1)[-1] if font is not None else None
-        width = el["absoluteSize"][0] if el["textWrapped"] and el["absoluteSize"] else None
-        measured, why = None, None
-        if not el["textScaled"] and el["absoluteSize"] and el["textSize"]:
-            kw = {"text": pseudo(text, expansion), "size": float(el["textSize"])}
-            if width:
-                kw["width"] = width
-            ff = val("FontFace")
-            if fname and fname != "Unknown":
-                kw["legacy_font"] = fname
-            elif isinstance(ff, dict) and ff.get("family"):
-                kw["font"] = {k: ff[k] for k in ("family", "weight", "style") if ff.get(k) is not None}
-            else:
-                why = "the element's font could not be read"
-            if why is None:
-                m = T.rbx_text_measure(**kw)
-                b = m.get("bounds") or m.get("size") or m.get("textBounds")
-                measured = _vec(b) if b is not None else None
-                if measured is None:
-                    why = m.get("error") or "rbx_text_measure answered no size"
-                else:
-                    measured_n += 1
-        state, over = judge(el, measured)
-        el.update(state=state, measured=measured, over=over)
-        if why and state == "unmeasured":
-            el["why"] = why
+        sample = pseudo(text, expansion)
+        el = _measure_text(vals, sample)
+        el.update(path=V.join_path(p), text=text[:200], pseudo=sample[:300])
+        if el["measured"] is not None:
+            measured_n += 1
         results.append(el)
     if not results:
         return {"ok": False, "ran": True, "elements": len(els),

@@ -53,7 +53,8 @@ def _load(path, tail):
 # ------------------------------------------------------------------------------------------------------ render_batch
 
 RENDER_BATCH_PARAMS = ("frames", "cameras", "outputDir", "prefix", "overwrite", "sheet", "columns", "resolutionX",
-                       "resolutionY", "samples", "maxSeconds", "allowSimulation", "reviewAsset", "noGpu")
+                       "resolutionY", "samples", "maxSeconds", "allowSimulation", "reviewAsset", "noGpu", "computeBackend",
+                       "allowCpuFallback")
 
 
 def _asset_passes(options):
@@ -90,6 +91,9 @@ def op_render_batch(params):
       allowSimulation (bool) frames that step a live simulation are refused without it
       noGpu (str)           render_still's: "cycles" (default) or "refuse" where there is no graphics driver; the reply
                             then has engineAsked, engineUsed and engineReason
+      computeBackend (str)  render_still's: OPTIX, CUDA, HIP, METAL, ONEAPI or CPU for every render of the batch - the same
+                            session preference, checked before the first render. allowCpuFallback too. Each row's device
+                            says what it rendered on
     Reply: renders [{camera, frame, file, wroteFile, fileBytes, seconds}], rendered, skipped (past maxSeconds), sheet
     {file, width, height, columns, rows, cell}, cameraRestored, frameRestored.
     """
@@ -188,7 +192,9 @@ def op_render_batch(params):
                              tail))
     no_gpu = drawcheck.choice(params.get("noGpu"))
     instead = {}
-    from .ops_render import op_render_still
+    from .ops_render import _still_backend, op_render_still
+    _still_backend(sc, params, tail)                     # a name or a device refused here, before the first render
+    backend = {k: params[k] for k in ("computeBackend", "allowCpuFallback") if params.get(k) is not None}
     cam0, frame0 = sc.camera, int(sc.frame_current)
     rows, skipped, t0, took = [], [], time.time(), []
     try:
@@ -202,7 +208,7 @@ def op_render_batch(params):
                 skipped.append(skip)
                 continue
             sc.camera = cam
-            call = dict(overrides, filePath=stem, frame=f, allowSimulation=True, noGpu=no_gpu)
+            call = dict(overrides, filePath=stem, frame=f, allowSimulation=True, noGpu=no_gpu, **backend)
             t1 = time.time()
             if label:
                 call.update(extra, camera=cam.name)
@@ -212,7 +218,12 @@ def op_render_batch(params):
                                                                               "engineNote", "notDrawn"))}
             rows.append({"camera": cam.name, "frame": f, "file": r.get("filePath"),
                          "wroteFile": bool(r.get("wroteFile")), "fileBytes": r.get("fileBytes"),
-                         "seconds": r.get("elapsedSeconds"), "resolution": r.get("resolution")})
+                         "seconds": r.get("elapsedSeconds"), "resolution": r.get("resolution"),
+                         "samples": r.get("samples")})
+            dev = r.get("device") or {}
+            rows[-1]["device"] = " ".join(str(v) for v in (dev.get("rendersOn"), dev.get("backend")) if v) or None
+            if r.get("cpuFallback"):
+                rows[-1]["cpuFallback"] = True
             if label:
                 rows[-1]["reviewPass"] = label
                 for key in ("reviewAsset", "review"):

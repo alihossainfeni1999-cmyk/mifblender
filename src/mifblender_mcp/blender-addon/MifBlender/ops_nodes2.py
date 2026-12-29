@@ -606,7 +606,11 @@ def _fill(tree, spec, group_map, tail, read_as=None):
             try:
                 N._write_node_property(node, str(key), val, tail)
             except MifOpError as exc:
-                unwritten.append("%s.%s: %s" % (node.name, key, str(exc).split(". ")[0]))
+                # the refusal whole, its "Available: ..." list with it (found 2026-12-06: CHEBYSHEV was refused and the
+                # build's own spelling, CHEBYCHEV, cut off); only the tail goes, said once below
+                text = str(exc)
+                unwritten.append("%s.%s: %s" % (node.name, key, (text[:-len(tail)] if tail and text.endswith(tail)
+                                                                 else text).strip().rstrip(".")))
         _set_ramp(node, row.get("colorRamp"), tail)
         _set_curves(node, row.get("curveMapping"))
     if unwritten:
@@ -625,6 +629,8 @@ def _fill(tree, spec, group_map, tail, read_as=None):
             if not hasattr(sock, "default_value") or not getattr(sock, "enabled", True):
                 continue
             value = N._coerce_input(node, sock, sock.identifier, v.get("value"), tail)
+            if isinstance(value, tuple):
+                v["value"] = list(value)     # the op's own copy: a grey or an [r, g, b] is compared as it was stored
             try:
                 sock.default_value = value
             except (TypeError, ValueError, AttributeError) as exc:
@@ -752,8 +758,8 @@ def op_build_node_graph(params):
       spec (dict)      {format, treeType, interface [{name, inOut, socketType, default, min, max}], panels [{name,
                        open, description, parent, sockets [interface index]}] (4.0+; nested panels 4.4+), nodes [{name,
                        type (bl_idname), location, width, label, parent, mute, hide, properties, nodeGroup,
-                       pairedOutput, items {collection: [{name, type}]}, inputs [{i, id, value}], outputs [{i,
-                       value}] (a Value or RGB node's own value), colorRamp, curveMapping}], links [[fromNode, output, toNode, input]] (a socket's index, name or
+                       pairedOutput, items {collection: [{name, type}]}, inputs [{i, id, value}] (one number on a
+                       colour input is that grey), outputs [{i, value}] (a Value or RGB node's own value), colorRamp, curveMapping}], links [[fromNode, output, toNode, input]] (a socket's index, name or
                        identifier; linksReadAs gives the index each name was read as), groups {name: spec}}
       specFile (str)   instead of spec: a .json file holding it (a generator's output, so a big spec does not pass
                        inline); refused beside spec, or when missing or not JSON

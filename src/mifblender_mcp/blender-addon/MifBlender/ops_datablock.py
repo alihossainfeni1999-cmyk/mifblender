@@ -16,6 +16,7 @@ import time
 
 import bpy
 
+from .ops_common import own_layers
 from .ops_common import (MifOpError, _rna_json, get_object, limit_rows, reject_unknown, rna_same, select_only,
                          selection_restore, selection_snapshot, take, take_bool, take_float, take_int)
 
@@ -613,7 +614,8 @@ def _apply_renames(params, plan, pool, kind, arm, from_obj, shared_skipped, owne
 # --------------------------------------------------------------------------------------------- manage_external_data
 
 _EXT_KEYS = ("action", "directory", "method", "kinds", "missingOnly", "limit", "names", "listAll")
-_EXT_ACTIONS = ("REPORT", "PACK", "PACK_ALL", "UNPACK", "MAKE_RELATIVE", "MAKE_ABSOLUTE", "FIND_MISSING")
+_EXT_ACTIONS = ("REPORT", "PACK", "PACK_ALL", "UNPACK", "MAKE_RELATIVE", "MAKE_ABSOLUTE", "FIND_MISSING",
+                "LOCALIZE_BUNDLED")
 # What ID.pack() / ID.unpack(method) exist on (measured 3.6.23 and 5.3.0: Image, Sound, VectorFont; Volume has neither)
 _PACKABLE = ("IMAGE", "SOUND", "FONT")
 _UNPACK_METHODS = ("USE_LOCAL", "WRITE_LOCAL", "USE_ORIGINAL", "WRITE_ORIGINAL")
@@ -665,6 +667,65 @@ def _summary(rows):
             "absolute": sum(1 for r in rows if not r["relative"]), "relative": sum(r["relative"] for r in rows)}
 
 
+def _is_bundled(path):
+    """Whether a library's file is one Blender ships (its essentials node groups, brushes, hair): under this Blender's
+    datafiles, or under any install's <version>/datafiles/assets, which is what a file from another machine names."""
+    ab = os.path.normcase(os.path.abspath(bpy.path.abspath(path)))
+    try:
+        own = bpy.utils.system_resource("DATAFILES")
+    except (TypeError, ValueError):
+        own = None
+    if own and ab.startswith(os.path.normcase(os.path.abspath(own)) + os.sep):
+        return True
+    return re.search(r"[\\/]\d+\.\d+[\\/]datafiles[\\/]assets[\\/]", ab, re.I) is not None
+
+
+def _library_ids(lib):
+    """Every data-block linked from this library."""
+    out = []
+    for prop in bpy.data.bl_rna.properties:
+        if prop.type != "COLLECTION" or prop.identifier in ("libraries", "rna_type"):
+            continue
+        for b in getattr(bpy.data, prop.identifier):
+            if getattr(b, "library", None) is lib or getattr(b, "library", None) == lib:
+                out.append((prop.identifier, b))
+    return out
+
+
+def _library_rows():
+    """The libraries this file links from: [{name, filepath, bundled, dataBlocks}]."""
+    return [{"name": lib.name, "filepath": lib.filepath, "bundled": _is_bundled(lib.filepath),
+             "dataBlocks": len(_library_ids(lib))} for lib in bpy.data.libraries]
+
+
+def _localize_bundled(tail):
+    """LOCALIZE_BUNDLED: what the file links from Blender's own bundled asset files, made part of the file."""
+    libs = [lib for lib in bpy.data.libraries if _is_bundled(lib.filepath)]
+    if not libs:
+        raise MifOpError("this file links nothing from a bundled asset file (%d library file(s) linked). %s"
+                         % (len(bpy.data.libraries), tail))
+    done, stuck, gone = [], [], []
+    for lib in libs:
+        ids = _library_ids(lib)
+        names = [(kind, b.name) for kind, b in ids]
+        # DIRECT USERS' FIRST, THEN WHAT THOSE BROUGHT: a pass can leave a nested group linked until its owner is local
+        for _ in range(4):
+            for _kind, b in ids:
+                if b.library is not None:
+                    b.make_local()
+            ids = _library_ids(lib)
+            if not ids:
+                break
+        left = {(kind, b.name) for kind, b in ids}
+        done += ["%s:%s" % row for row in names if row not in left]
+        stuck += ["%s:%s" % row for row in sorted(left)]
+        if not left:
+            gone.append(lib.filepath)
+            bpy.data.libraries.remove(lib)
+    return {"madeLocal": done[:100], "madeLocalCount": len(done), "stillLinked": stuck[:50] or None,
+            "librariesRemoved": gone}
+
+
 def _named_blocks(raw, tail):
     """names ['IMAGE:Wood', 'SOUND:Hit', ...] -> [(kind, block)], each resolved before anything changes."""
     if not isinstance(raw, list) or not raw or not all(isinstance(n, str) for n in raw):
@@ -698,7 +759,10 @@ def op_manage_external_data(params):
 
     params:
       action (str)          REPORT (default) | PACK (names required) | PACK_ALL | UNPACK | MAKE_RELATIVE |
-                            MAKE_ABSOLUTE | FIND_MISSING
+                            MAKE_ABSOLUTE | FIND_MISSING | LOCALIZE_BUNDLED (4.1+'s Smooth by Angle and the other
+                            node groups Blender ships are linked from its install folder, which no pack action takes
+                            along: this makes them part of the file). Every reply's librariesLinked names the library
+                            files still linked, bundled saying which are Blender's own
       names (list)          PACK and UNPACK: only these, as 'KIND:Name' (KIND IMAGE, SOUND or FONT); UNPACK without
                             names unpacks every packed file
       method (str)          UNPACK: USE_LOCAL | WRITE_LOCAL (default: //textures/ beside the .blend, existing files
@@ -742,7 +806,9 @@ def op_manage_external_data(params):
     elif action == "PACK":
         raise MifOpError("PACK packs the datablocks in names (['IMAGE:Wood']); PACK_ALL packs every file. %s" % tail)
     try:
-        if action == "PACK":
+        if action == "LOCALIZE_BUNDLED":
+            detail.update(_localize_bundled(tail))
+        elif action == "PACK":
             rows = {(r["kind"], r["name"]): r for r in before}
             for kind, block in named:
                 r = rows.get((kind, block.name))
@@ -835,6 +901,14 @@ def op_manage_external_data(params):
                           for r in after if (r["kind"], r["name"]) in old
                           and (old[(r["kind"], r["name"])]["filepath"], old[(r["kind"], r["name"])]["packed"])
                           != (r["filepath"], r["packed"])][:200]
+    libs = _library_rows()
+    out["librariesLinked"] = libs
+    bundled = [r["filepath"] for r in libs if r["bundled"]]
+    if bundled and action in ("REPORT", "PACK_ALL"):
+        out["bundledNote"] = ("%d library file(s) belong to a Blender install (%s): on a machine without that install at "
+                              "that path the file opens with their node groups missing, and PACK_ALL does not take them. "
+                              "LOCALIZE_BUNDLED makes them part of this file."
+                              % (len(bundled), ", ".join(os.path.basename(p) for p in bundled[:6])))
     if out["after"]["missing"]:
         out["warning"] = ("%d external file(s) are neither on disk nor packed - the file opens with them missing here "
                           "too; FIND_MISSING searches a folder for them" % out["after"]["missing"])
@@ -898,7 +972,7 @@ def op_object_relations(params):
             if "DATA" in what and o.data is not None:
                 row["dataBefore"], row["dataUsersBefore"] = o.data.name, o.data.users
                 if o.data.users > 1:
-                    o.data = o.data.copy()
+                    o.data = own_layers(o.data.copy())
                 row["data"], row["dataUsers"] = o.data.name, o.data.users
             if "MATERIALS" in what:
                 mats = []

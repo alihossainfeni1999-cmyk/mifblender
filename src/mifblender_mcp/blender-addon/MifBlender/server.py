@@ -106,13 +106,17 @@ DEFAULT_JOB_TIMEOUT = 150.0
 SENTRY_AFTER = 0.5      # a -b op must have run this long before the sentry answers for it (a quick op is the main loop's)
 PREAUTH_SECONDS = 30.0
 MAX_PENDING_AUTH = 4
+REFUSED_LINGER = 0.5    # seconds a refused connection is read after the refusal, so that it arrives (_close_refused)
+MAX_LINGERING = 16      # refused connections read at once; past it one is closed at once
 MAX_CLIENTS = 32
-# WRONG TOKENS ARE THROTTLED (1.5.6, audit A-14): any number used to be answered at full speed. Past BAD_TOKEN_FREE wrong
-# tokens within BAD_TOKEN_WINDOW seconds, a new connection is refused code busy (with retryAfterSeconds) until a wait
-# that doubles per further wrong token, capped at BAD_TOKEN_MAX_WAIT, has passed since the last one.
+# During a burst, check the first frame before refusing the connection. A client with the right token can still work.
+# Keep the old half-second cost of a wrong guess off the accept loop and Blender's main thread.
 BAD_TOKEN_WINDOW = 10
 BAD_TOKEN_FREE = 5
 BAD_TOKEN_MAX_WAIT = 5.0
+BAD_TOKEN_READ_SECONDS = 0.5
+BAD_TOKEN_REPLY_SECONDS = 0.5
+MAX_WAITING_REFUSALS = 4    # leave room for new clients even during a continuous burst
 # A BACKGROUND Blender reads a frame only once select() says it has started arriving, so an authenticated client's
 # frame must then finish within this many seconds: one stalled half-frame must not freeze every other client.
 FRAME_SECONDS = 60.0
@@ -212,6 +216,24 @@ def remove_timer():
 # ---------------------------------------------------------------------------
 # Dispatch  (runs on the MAIN thread only, from _drain_timer or inline in -b)
 # ---------------------------------------------------------------------------
+
+def _degrees_hint(op, params, result):
+    """EVERY rotation [x, y, z] IS IN RADIANS, and one past a full turn is degrees somebody forgot to convert (2026-12-25).
+    transform_object and create_primitive said so; a camera, an empty, a light or a duplicate turned by 90 took it in
+    silence. One place for all of them, beside the reply; an op that answers for itself keeps its own words. A keyframe is left alone:
+    a wheel's key past a full turn is a spin."""
+    rot = params.get("rotation") if isinstance(params, dict) and op != "set_keyframe" else None
+    if isinstance(rot, dict):
+        rot = [rot.get(k, 0.0) for k in ("x", "y", "z")]
+    if not isinstance(rot, (list, tuple)) or len(rot) != 3 or not isinstance(result, dict) or result.get("degreesWarning") \
+            or result.get("ok") is False or any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in rot):
+        return result
+    if any(abs(v) > 2 * math.pi + 1e-6 for v in rot):
+        result["degreesWarning"] = ("rotation %s was read as RADIANS, and a value past a full turn (6.2832) can only be "
+                                    "degrees. If degrees were meant, send %s."
+                                    % (list(rot), [round(math.radians(v), 6) for v in rot]))
+    return result
+
 
 def _closest_ops(name, table, limit=5):
     """The op names a caller most likely meant: shared words first, weighted by how rare each word is, then spelling.
@@ -344,6 +366,14 @@ def _builtin_op_table():
     table.update(ops_sculpt.OPS)
     from . import ops_gamebake
     table.update(ops_gamebake.OPS)
+    from . import ops_fasteners               # fasteners (2026-12-25)
+    table.update(ops_fasteners.OPS)
+    from . import ops_wood                    # wood_material (2026-12-25)
+    table.update(ops_wood.OPS)
+    from . import ops_fidelity                # fidelity_pass (2026-12-25)
+    table.update(ops_fidelity.OPS)
+    from . import ops_longjob                 # long_job (2026-12-25)
+    table.update(ops_longjob.OPS)
     from . import ops_detailbake
     table.update(ops_detailbake.OPS)
     from . import ops_print
@@ -356,6 +386,8 @@ def _builtin_op_table():
     table.update(ops_select.OPS)
     from . import ops_sceneaudit
     table.update(ops_sceneaudit.OPS)
+    from . import ops_building
+    table.update(ops_building.OPS)
     from . import ops_uvplus
     table.update(ops_uvplus.OPS)
     from . import ops_bakeplus
@@ -533,6 +565,11 @@ def _batch_target_preview(params, planned):
     return out
 
 
+def _checks(name, params):
+    from . import mesh_check
+    return mesh_check.applies(name, params)
+
+
 def _run_batch(params, table, started, committing=False):
     """Run several ops as ONE job, and report exactly what happened to each.
 
@@ -574,7 +611,7 @@ def _run_batch(params, table, started, committing=False):
                ("ops", "continueOnError", "budgetSeconds", "stopOnBudget")]
     if unknown:
         raise MifOpError("batch: unknown param(s) %s. Accepted: ops, continueOnError, "
-                         "budgetSeconds, stopOnBudget. NOTHING was run."
+                         "budgetSeconds, stopOnBudget, check, and variants with into. NOTHING was run."
                          % ", ".join(sorted(unknown)))
 
     # EVERY ENTRY CHECKED BEFORE ANY OF THEM RUNS. A batch whose eighth entry names an op that does
@@ -613,6 +650,9 @@ def _run_batch(params, table, started, committing=False):
                              "checked before any of it runs, so a typo in the last entry does not "
                              "leave the first eight applied." % (i, name, (" (closest: %s)" % ", ".join(near))
                                                                   if near else ""))
+        if "check" in sub_params and _checks(name, sub_params):
+            raise MifOpError("ops[%d] ('%s') has 'check': a batch is checked once, at its end - pass check beside ops. "
+                             "NOTHING was run." % (i, name))
         prepared.append((name, sub_params, fn))
 
     # take_bool and finite_float, not bool() and float(). Measured on 5.0.1, 2026-09-21: bool("false") is True,
@@ -628,9 +668,10 @@ def _run_batch(params, table, started, committing=False):
 
     # THE CHANGE CAP: counted whole, after every entry has been checked and before the first
     # op runs. Over the cap it raises a preview to commit with its previewId - unless this IS that commit.
+    in_parts = None
     if not committing:
         from . import cap
-        cap.gate("batch", params)
+        in_parts = cap.gate("batch", params)
 
     multi_bake = sum(name == "roblox_pbr_bake" for name, _, _ in prepared) > 1
     if multi_bake:
@@ -661,7 +702,7 @@ def _run_batch(params, table, started, committing=False):
         row = {"index": i, "op": name}
         sub_seq = journal.call_start(name, sub_params, batch=parent_seq, index=i)
         try:
-            res = fn(sub_params)
+            res = _degrees_hint(name, sub_params, fn(sub_params))
             if isinstance(res, dict):
                 row["result"] = res
             elif res is not None:
@@ -732,6 +773,10 @@ def _run_batch(params, table, started, committing=False):
         # written by the dispatcher once the batch's undo step is pushed or not - see _atomic_note.
         "atomic": False,
     }
+    if in_parts:
+        out["parts"] = in_parts
+        out["partsNote"] = ("over the change cap, and only by things this batch makes, so it ran in %d parts (first and last "
+                            "op of each) instead of asking first; one undo still takes it all back" % len(in_parts))
     if saved_at is not None:
         out["savedAt"] = saved_at
         out["savedAfterLastWrite"] = not wrote_after_save
@@ -954,15 +999,20 @@ def _execute(request):
         agent = journal.clean_agent(request.get("agent"))
     seq = journal.call_start(endpoint, params, agent=agent)
     response, escaped = None, None
-    from . import ops_common
+    from . import mesh_check, ops_common
     deadline = request.get("deadline") if isinstance(request, dict) else None
     ops_common.CALL_DEADLINE[0] = (float(deadline) if isinstance(deadline, (int, float))
                                    and not isinstance(deadline, bool) and math.isfinite(deadline) else None)
     try:
         from . import game_ready_build
         built = game_ready_build.snapshot(endpoint)
-        response = _late_refusal(endpoint) or _dispatch(request, started)
+        checking, refused = mesh_check.take_flag(endpoint, params)
+        # a batch of variants answers a check in each variant's own row
+        was = mesh_check.before() if checking and "variants" not in params else None
+        response = ({"ok": False, "endpoint": endpoint, "nothingWritten": True, "error": refused} if refused else
+                    _late_refusal(endpoint) or _dispatch(request, started))
         response = game_ready_build.finish(endpoint, built, response)
+        response = mesh_check.finish(was, response)
     except BaseException as exc:                                  # noqa: BLE001 - recorded, then re-raised untouched
         escaped = exc
         raise
@@ -1071,6 +1121,7 @@ def _dispatch(request, started):
             return jsonable(dict(getattr(exc, "payload", None) or {}, ok=False, endpoint="batch", error=str(exc),
                                  nothingWritten=True, elapsedMs=round((time.perf_counter() - started) * 1000.0, 2)))
         if bulk == "commit" and preview.is_bulk_batch(params.get("previewId")):
+            ops_undo.begin_poll("batch", params)
             ops_undo.before_write("batch")
             try:
                 result = preview.answer_commit("batch", params, preview.batch_runner(table), preview.batch_spec(table))
@@ -1081,13 +1132,22 @@ def _dispatch(request, started):
                 ops_undo.after_write("batch", "batch of %d (previewed)" % len(result.get("result", {}).get("results")
                                                                             or []), result=result)
             return jsonable(dict(result, endpoint="batch", elapsedMs=round((time.perf_counter() - started) * 1000.0, 2)))
+        # a batch of reads pushes no step, as each of them alone (ops_undo.reads_only)
+        ops_undo.begin_poll("batch", params)
         ops_undo.before_write("batch")
         try:
             # {previewId} alone commits the batch a capped call previewed: the stored ops, exactly (cap.take_commit).
             committing = "previewId" in params
             if committing:
                 params = cap.take_commit("batch", params)
-            result = _run_batch(params, table, started, committing=committing)
+            if "variants" in params:
+                from . import variants
+                if not committing:
+                    variants.plan(params)
+                    cap.gate("batch", params)
+                result = variants.run(params, table, started, lambda p, t, s: _run_batch(p, t, s, committing=True))
+            else:
+                result = _run_batch(params, table, started, committing=committing)
         except MifOpError as exc:
             ops_undo.after_write("batch")
             return jsonable(dict(getattr(exc, "payload", None) or {}, ok=False, endpoint="batch", error=str(exc),
@@ -1139,7 +1199,7 @@ def _dispatch(request, started):
             params = cap.take_commit(endpoint, params)
         else:
             cap.gate(endpoint, params)
-        result = fn(params)
+        result = _degrees_hint(endpoint, params, fn(params))
     except MifOpError as exc:
         if not polling or ops_undo.end_poll()[1]:
             ops_undo.after_write(endpoint, refused=True)
@@ -1276,10 +1336,13 @@ class MifBlenderServer:
         self._clients = 0
         self._pending_auth = 0             # connections whose first good-token frame has not arrived (PREAUTH_SECONDS)
         self._count_lock = threading.Lock()
+        self._lingering = threading.BoundedSemaphore(MAX_LINGERING)
         self._running_op = None            # background mode: (endpoint, started monotonic) while the main thread is in an op
         self._handoff = queue.Queue()      # background mode: (client, addr) the sentry accepted that the main loop must serve
         self._wake_w = None                # background mode: written by the sentry so the main loop's select returns
-        self._bad_tokens = collections.deque(maxlen=64)   # monotonic times of frames refused bad_token (A-14)
+        self._bad_tokens = collections.deque(maxlen=64)   # wrong frames, including those refused busy
+        self._busy_replies = collections.deque()         # (socket, earliest reply time), oldest first
+        self._next_bad_reply = 0.0
         self._accept_errors = 0            # accept() OSErrors survived while listening (_accept_failed)
         self.loop_end_reason = None        # why the accept loop ended (_loop_ended), once it has
 
@@ -1362,13 +1425,29 @@ class MifBlenderServer:
         if bpy.app.background:
             # No event loop in -b, so the drain timer will never fire. Run
             # everything on this (the main) thread. THIS BLOCKS.
+            self._warm()
             self._log("background mode: blocking accept loop on the main thread")
             self._server_loop()
         else:
             self.server_thread = threading.Thread(
                 target=self._server_loop, name="MifBlenderAccept", daemon=True)
             self.server_thread.start()
+            try:
+                bpy.app.timers.register(self._warm, first_interval=0.1)
+            except Exception:                                      # noqa: BLE001 - only the first ping is slower then
+                pass
         return True
+
+    def _warm(self):
+        """Answer one ping to nobody before the first caller does (2026-12-25). The first ping of a fresh Blender imports
+        every op module and reads the install, 0.7 to 1.4 s; past SENTRY_AFTER the sentry answered it with no version, no
+        op list and busyWith ping. The port is already bound, so a caller that connects meanwhile waits in the backlog
+        and gets the full reply. A window does this on its first timer tick, so its start is not held up."""
+        try:
+            _op_table()["ping"]({})
+        except Exception as exc:                                   # noqa: BLE001 - the first real ping says it
+            self._log("warm-up ping failed: %s" % exc)
+        return None
 
     def _register(self):
         try:
@@ -1477,7 +1556,7 @@ class MifBlenderServer:
         except BaseException as exc:                    # noqa: BLE001 - named, then raised on
             self._loop_ended("%s: %s" % (type(exc).__name__, exc))
             raise
-        self._loop_ended(None)
+        self._loop_ended(getattr(self, "_loop_end_why", None))
 
     def _accept_failed(self, exc):
         """An accept() that raised OSError: True to keep accepting (a transient error, logged), False when the listening
@@ -1540,9 +1619,8 @@ class MifBlenderServer:
                 pass
             return False
 
-        throttle = self._bad_token_wait()
         with self._count_lock:
-            full = throttle > 0 or self._clients >= MAX_CLIENTS or self._pending_auth >= MAX_PENDING_AUTH
+            full = self._clients >= MAX_CLIENTS or self._pending_auth >= MAX_PENDING_AUTH
             if not full:
                 self._clients += 1
                 self._pending_auth += 1
@@ -1553,24 +1631,20 @@ class MifBlenderServer:
                 # what the client already sent is read and dropped first: a socket closed with unread bytes is
                 # reset, and a reset discards the refusal on its way (measured: a client that sent its frame
                 # at once got WinError 10053 and never the code busy below)
-                stop_at, dropped = time.monotonic() + 0.5, 0      # bounded: half a second, 1 MiB
+                dropped = 0
                 try:
-                    while dropped < (1 << 20) and time.monotonic() < stop_at:
-                        client.settimeout(max(0.01, stop_at - time.monotonic()))
+                    # At capacity there is no reader slot. Drain only bytes already here, even in background mode.
+                    client.setblocking(False)
+                    while dropped < (1 << 20):
                         chunk = client.recv(65536)
                         if not chunk:
                             break
                         dropped += len(chunk)
                 except OSError:
                     pass
-                client.settimeout(2.0)
+                throttle = self._bad_token_wait()
                 if throttle > 0:
-                    framing.send_json_message(client, {
-                        "ok": False, "code": "busy", "retryAfterSeconds": round(throttle, 1),
-                        "error": "MifBlender refused this connection before reading it: %d frames with a wrong token "
-                                 "arrived in the last %d s, so new connections wait %.1f s. Nothing was run. Check "
-                                 "the token this client sends." % (len(self._recent_bad_tokens()), BAD_TOKEN_WINDOW,
-                                                                   throttle)})
+                    framing.send_json_message(client, self._token_busy(throttle))
                 else:
                     framing.send_json_message(client, {
                         "ok": False, "code": "busy",
@@ -1581,13 +1655,48 @@ class MifBlenderServer:
                                                PREAUTH_SECONDS)})
             except Exception:
                 pass
-            try:
-                client.close()
-            except Exception:
-                pass
+            self._close_refused(client)
             return False
         self._log("client connected from %s:%d" % addr)
         return True
+
+    def _close_refused(self, client):
+        """Close a refused connection once the client has read why. A frame that lands after the close resets the socket
+        and the reset discards the refusal: measured on Windows 2026-12-26, 6 of 40 refused clients read WinError 10053
+        and no code busy. So the sending side closes now, and a short thread reads what still arrives, for
+        REFUSED_LINGER seconds at most; the caller (the main thread, in background mode) never waits. Past
+        MAX_LINGERING such threads the socket is closed at once."""
+        def linger():
+            try:
+                stop_at, got = time.monotonic() + REFUSED_LINGER, 0
+                while got < (1 << 20):
+                    client.settimeout(max(0.01, stop_at - time.monotonic()))
+                    chunk = client.recv(65536)
+                    if not chunk or time.monotonic() >= stop_at:
+                        break
+                    got += len(chunk)
+            except OSError:
+                pass
+            finally:
+                try:
+                    client.close()
+                finally:
+                    self._lingering.release()
+        if not self._lingering.acquire(blocking=False):
+            try:
+                client.close()
+            except OSError:
+                pass
+            return
+        try:
+            client.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+        try:
+            threading.Thread(target=linger, name="MifBlenderRefused", daemon=True).start()
+        except RuntimeError:                               # no thread to be had: close as before
+            self._lingering.release()
+            client.close()
 
     def _serve_multiplexed(self):
         """BACKGROUND MODE, MAIN THREAD: one select() over the listening socket and every open client. A client is read
@@ -1598,12 +1707,24 @@ class MifBlenderServer:
         threading.Thread(target=self._sentry, name="MifBlenderSentry", daemon=True).start()
         try:
             while self.running:
-                watch = [self.socket, wake_r] + list(clients)
+                # Finish readable first frames before accepting more. A decided refusal frees its reader slot
+                # immediately, even when the listening socket has a whole burst of connections queued.
+                watch = list(clients) + [self.socket, wake_r]
+                now = time.monotonic()
+                timeout = min([1.0] + [max(0.0, st["deadline"] - now) for st in clients.values()
+                                       if not st["authed"]])
                 try:
-                    readable, _, broken = select.select(watch, [], watch, 1.0)
+                    readable, _, broken = select.select(watch, [], watch, timeout)
                 except (OSError, ValueError):
                     # a socket closed under us (stop(), or a client gone between the list and the call)
                     if not self.running or self.socket is None:
+                        break
+                    # THE LISTENING SOCKET ITSELF CLOSED WHILE RUNNING (measured 2026-12-21: closing it in a headless
+                    # 5.0.1 left this branch looping at half a core, the process alive with no listener, nothing on
+                    # stderr and the registry row still "listening") - end the loop with the reason, so _loop_ended
+                    # says it and marks the row for bl_status.
+                    if self.socket.fileno() < 0:
+                        self._loop_end_why = "the listening socket was closed while the server was running"
                         break
                     for c in [c for c in clients if c.fileno() < 0]:
                         self._drop(c, clients.pop(c), "socket closed")
@@ -1648,10 +1769,13 @@ class MifBlenderServer:
                         keep = False
                     if not keep:
                         self._drop(c, clients.pop(c), None)
-                # a connection that never sends its first frame is dropped at PREAUTH_SECONDS, as in a window Blender
+                # A silent socket never becomes readable. A partial frame has the same absolute deadline.
                 now = time.monotonic()
-                for c in [c for c, st in clients.items() if not st["authed"] and now - st["since"] > PREAUTH_SECONDS]:
-                    self._drop(c, clients.pop(c), "no frame within %d s of connecting" % PREAUTH_SECONDS)
+                for c, st in list(clients.items()):
+                    if not st["authed"] and now >= st["deadline"]:
+                        if st["guarded"]:
+                            st["busy_at"] = st["since"] + BAD_TOKEN_REPLY_SECONDS
+                        self._drop(c, clients.pop(c), "first frame did not arrive by its deadline")
         finally:
             for c in list(clients):
                 self._drop(c, clients.pop(c), None)
@@ -1780,21 +1904,88 @@ class MifBlenderServer:
                                      % op})
         return True
 
-    @staticmethod
-    def _new_state():
-        return {"authed": False, "since": time.monotonic()}
+    def _new_state(self):
+        now = time.monotonic()
+        guarded = self._bad_token_wait(now) > 0
+        seconds = BAD_TOKEN_READ_SECONDS if guarded else PREAUTH_SECONDS
+        return {"authed": False, "since": now, "guarded": guarded, "deadline": now + seconds}
+
+    def _read_first(self, client, st, background):
+        # In background mode return to select whenever a header or body is incomplete. This also covers
+        # connections accepted just before a burst began, with the ordinary 30-second deadline.
+        progress = st.setdefault("read", {}) if background else None
+        body = framing.receive_framed_bytes(client, deadline=st["deadline"], progress=progress)
+        st.pop("read", None)
+        client.settimeout(None)
+        return self._first_request(body)
+
+    def _token_busy(self, wait):
+        return {"ok": False, "code": "busy", "retryAfterSeconds": max(0.1, round(wait, 1)),
+                "error": "Too many frames with a wrong token. Nothing was run. Check this client's token "
+                         "and retry after the indicated wait."}
+
+    def _reject_token(self, client, st, request):
+        with self._count_lock:
+            now = time.monotonic()
+            guarded = st["guarded"] or self._bad_token_wait(now) > 0
+            self._bad_tokens.append(now)
+            if guarded:
+                st["busy_at"] = now + BAD_TOKEN_REPLY_SECONDS
+        if not guarded:
+            self._reply(client, self._auth_refusal(request))
+
+    def _arm_busy_reply(self):
+        """Called with _count_lock held. One timer serves the whole bounded queue."""
+        due = max(self._next_bad_reply, self._busy_replies[0][1])
+        timer = threading.Timer(max(0.0, due - time.monotonic()), self._finish_busy)
+        timer.daemon = True
+        timer.start()
+
+    def _finish_busy(self):
+        with self._count_lock:
+            now = time.monotonic()
+            client, due = self._busy_replies[0]
+            # The oldest socket may have been evicted since this timer was armed.
+            if now < max(due, self._next_bad_reply):
+                self._arm_busy_reply()
+                return
+            self._busy_replies.popleft()
+            # Space actual answers apart. Evicted guesses must neither get an early answer nor build up a
+            # backlog of reserved reply times that survives the flood.
+            self._next_bad_reply = now + BAD_TOKEN_REPLY_SECONDS
+            if self._busy_replies:
+                self._arm_busy_reply()
+        try:
+            client.settimeout(BAD_TOKEN_REPLY_SECONDS)
+            self._reply(client, self._token_busy(self._bad_token_wait()))
+        except OSError:
+            pass
+        finally:
+            self._close_counted(client)
+
+    def _close_counted(self, client):
+        try:
+            client.close()
+        except OSError:
+            pass
+        with self._count_lock:
+            self._clients = max(0, self._clients - 1)
 
     def _drop(self, client, st, why):
         if why:
             self._log("client dropped: %s" % why)
-        try:
-            client.close()
-        except Exception:
-            pass
         with self._count_lock:
-            self._clients = max(0, self._clients - 1)
             if not st["authed"]:
                 self._pending_auth = max(0, self._pending_auth - 1)
+            if "busy_at" in st:
+                # The decision is final. Only the socket counts against MAX_CLIENTS while its answer waits.
+                self._busy_replies.append((client, st["busy_at"]))
+                if len(self._busy_replies) == 1:
+                    self._arm_busy_reply()
+                if len(self._busy_replies) <= MAX_WAITING_REFUSALS:
+                    return
+                client, _ = self._busy_replies.popleft()
+        self._close_counted(client)
 
     # -- per-client loop ---------------------------------------------------
     def _handle_client(self, client):
@@ -1820,12 +2011,12 @@ class MifBlenderServer:
         authed = st["authed"]
         try:
             if not authed:
-                # the whole first frame by its deadline (PREAUTH_SECONDS from connecting); the keep-alive wait after it
-                # is open
-                body = framing.receive_framed_bytes(client, deadline=st["since"] + PREAUTH_SECONDS)
-                request = self._first_request(body)
-                del body
-                client.settimeout(None)
+                try:
+                    request = self._read_first(client, st, background)
+                except BlockingIOError:
+                    if background:
+                        return True     # resume this frame when select reports more bytes
+                    raise
             elif background:
                 # select() said this frame has begun: it must finish soon, or every other client waits behind it
                 request = framing.receive_framed_json(client, deadline=time.monotonic() + FRAME_SECONDS)
@@ -1833,28 +2024,39 @@ class MifBlenderServer:
             else:
                 request = framing.receive_framed_json(client)
         except socket.timeout as exc:
+            if not authed and st["guarded"]:
+                st["busy_at"] = st["since"] + BAD_TOKEN_REPLY_SECONDS
+                return False
             self._log("client dropped: %s" % ("no frame within %d s of connecting (%s)" % (PREAUTH_SECONDS, exc)
                                               if not authed else exc))
             return False
         except json.JSONDecodeError as exc:
+            if not authed and st["guarded"]:
+                st["busy_at"] = st["since"] + BAD_TOKEN_REPLY_SECONDS
+                return False
             # Must precede the ValueError arm below -- JSONDecodeError IS a
             # ValueError, and a mis-encoded body deserves a real answer
             # rather than a silent hang-up.
             self._reply(client, {"ok": False, "error": "malformed JSON body: %s" % exc})
             return False
         except (ConnectionError, OSError, ValueError) as exc:
+            if not authed and st["guarded"]:
+                st["busy_at"] = st["since"] + BAD_TOKEN_REPLY_SECONDS
             self._log("client gone / bad frame: %s" % exc)
             return False
 
         if not isinstance(request, dict):
+            if not authed and st["guarded"]:
+                self._reject_token(client, st, request)
+                return False
             return self._reply(client, {"ok": False, "error": "frame must be a JSON object"})
 
         if not self._auth_ok(request):
-            self._bad_tokens.append(time.monotonic())
-            self._reply(client, self._auth_refusal(request))
+            self._reject_token(client, st, request)
             return False
         if not authed:
             st["authed"] = True
+            st["guarded"] = False
             with self._count_lock:
                 self._pending_auth = max(0, self._pending_auth - 1)
 
@@ -1958,10 +2160,8 @@ class MifBlenderServer:
         return [t for t in list(self._bad_tokens) if now - t <= BAD_TOKEN_WINDOW]
 
     def _bad_token_wait(self, now=None):
-        """Seconds a new connection must still wait after a burst of wrong tokens (0 = admit). BAD_TOKEN_FREE wrong
-        tokens in BAD_TOKEN_WINDOW seconds are free - a client that retries with its other token (the MCP server does,
-        once) never meets this - and past them each one doubles the wait from the last, to BAD_TOKEN_MAX_WAIT. A refusal,
-        never a sleep: in a background Blender _admit runs on the main thread."""
+        """Seconds left on the wrong-token guard. Each further wrong frame doubles the wait from the last one,
+        up to BAD_TOKEN_MAX_WAIT. A good token passes throughout."""
         now = time.monotonic() if now is None else now
         recent = self._recent_bad_tokens(now)
         if len(recent) < BAD_TOKEN_FREE:

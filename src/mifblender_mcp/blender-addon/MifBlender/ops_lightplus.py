@@ -50,6 +50,7 @@ MEASURED (Cycles, a white Diffuse card, Standard view, no bounces - the pixel is
 """
 import math
 import os
+import re
 
 import bpy
 import bmesh
@@ -741,6 +742,41 @@ def _emissive_rows(vl):
     return rows
 
 
+def _light_group(name):
+    """A light's name group: its name without the number at its end, so 'Panel', 'Panel.014' and 'Panel_02' are one."""
+    return re.sub(r"[ _.\-]*[0-9]+$", "", re.sub(r"\.[0-9]{3,}$", "", name)) or name
+
+
+def _quiet_findings(cls, unit):
+    """underTwoPercent for one class: a light under 2% of the share an EVEN split would give the lights of its kind and
+    name group is quiet beside its like; a group (or a lone light) whose whole power is under 2% of the class total is
+    quiet as one, said in one finding with its count. A rig of 214 equal lamps, each 0.5% of the total, says nothing."""
+    total = sum(r["power"] for r in cls)
+    if total <= 0 or len(cls) < 2:
+        return []
+    groups = {}
+    for r in cls:
+        if r["power"] > 0:
+            groups.setdefault((r["type"], _light_group(r.get("light", r.get("object")) or "")), []).append(r)
+    out = []
+    for (kind, base), rows in groups.items():
+        whole, name = sum(r["power"] for r in rows), (lambda r: r.get("light", r.get("object")))
+        if whole / total < _QUIET_SHARE:
+            f = {"check": "underTwoPercent", "light": name(rows[0]), "share": round(whole / total, 6),
+                 "detail": "under 2%% of the %s total - barely seen beside the key" % unit}
+            if len(rows) > 1:
+                f.update(group=base, type=kind, count=len(rows), lights=[name(r) for r in rows[:10]],
+                         detail="%d lights of one group are together under 2%% of the %s total" % (len(rows), unit))
+            out.append(f)
+            continue
+        even = whole / len(rows)
+        out.extend({"check": "underTwoPercent", "light": name(r), "share": r["share"], "group": base, "type": kind,
+                    "shareOfGroupMean": round(r["power"] / even, 6),
+                    "detail": "under 2%% of the mean power of the %d lights of its group" % len(rows)}
+                   for r in rows if r["power"] < _QUIET_SHARE * even)
+    return out
+
+
 def op_light_power_budget(params):
     """Every light's emitted power with exposure and normalize included (5.0+), its share and stops from the key
     light, emissive meshes estimated, and - with at - each light's irradiance at a point and its share there.
@@ -752,9 +788,10 @@ def op_light_power_budget(params):
       occlusion (bool)     cast rays at `at`, default true
       emissive (bool)      add meshes whose material emits a constant (power pi x strength x luminance x area per
                            side - an estimate), default true
-      listLimit (int)      rows listed, default 100
+      listLimit (int)      rows listed, and findings listed, default 100; findingCount is the whole number
     Suns are W/m2 and the rest W, so each is a class of its own: share and stopsFromKey are within the class. A spot's
-    power is that of the point it is cut from. A light under 2% of its class's total (a design choice) is called out.
+    power is that of the point it is cut from. Called out: a name group (Panel, Panel.001, ...) of one light type under 2% of
+    its class's total, once with its count, and a light under 2% of its own group's mean.
     Read-only.
     """
     reject_unknown(params, LIGHT_POWER_BUDGET_PARAMS, "light_power_budget")
@@ -802,12 +839,9 @@ def op_light_power_budget(params):
             if r["power"] <= 0.0:
                 findings.append({"check": "zeroPower", "light": r.get("light", r.get("object")),
                                  "detail": "emits nothing - energy or exposure takes it to 0"})
-            elif total > 0 and r["power"] / total < _QUIET_SHARE and len(cls) > 1:
-                findings.append({"check": "underTwoPercent", "light": r.get("light", r.get("object")),
-                                 "share": r["share"],
-                                 "detail": "under 2%% of the %s total - barely seen beside the key" % unit})
         if cls:
             classes[unit] = {"total": round(total, 6), "key": key.get("light", key.get("object")), "count": len(cls)}
+            findings.extend(_quiet_findings(cls, unit))
     for r in rows:
         how = r.get("powerFrom") or {}
         if how.get("exposure") or how.get("normalize") is False:
@@ -816,8 +850,8 @@ def op_light_power_budget(params):
                              "energy" % (how.get("exposure"), how.get("normalize"), r["power"])})
     rows.sort(key=lambda r: (r["unit"], -r["power"]))
     out = {"lights": rows[:limit], "count": len(rows), "truncated": len(rows) > limit,
-           "watts": classes.get("W"), "suns": classes.get("W/m2"), "findings": findings,
-           "findingCount": len(findings), "blenderVersion": bpy.app.version_string}
+           "watts": classes.get("W"), "suns": classes.get("W/m2"), "findings": findings[:limit],
+           "findingCount": len(findings), "findingsTruncated": len(findings) > limit, "blenderVersion": bpy.app.version_string}
     if at is not None:
         sc = bpy.context.scene
         p = Vector(at)

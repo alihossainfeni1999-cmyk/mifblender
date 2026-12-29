@@ -7,6 +7,7 @@ import io
 import math
 import os
 import sys
+import threading
 import time
 import traceback
 from contextlib import redirect_stdout, redirect_stderr
@@ -18,7 +19,7 @@ from .ops_common import (remove_objects, MifOpError, UU_PER_BU, VIS_FLAGS, assig
                          finite_floats, finite_int, get_object, jsonable,
                          limit_rows, material_slot_names, mesh_counts, object_info, reject_unknown,
                          require_editable, rnd, take,
-                         take_bool, take_float, take_int, vis_target, visibility_readback)
+                         take_bool, take_float, take_int, vis_target, visibility_readback, write_folders)
 
 
 def _prefs():
@@ -32,8 +33,10 @@ def _prefs():
 
 def op_ping(params):
     """Is this add-on answering, and which one: versions, protocol, pid, open .blend, generative switches, change cap,
-    op list, source hash and install check; echo comes back as sent."""
-    reject_unknown(params, {"echo"}, "ping")
+    op list, source hash and install check; echo comes back as sent. writeFolders lists where tools may save files and
+    how a person adds one; outputFolder asks about one folder before any work: writeFolders.checked.allowed."""
+    reject_unknown(params, {"echo", "outputFolder"}, "ping")
+    wanted = take(params, "outputFolder", kind=str)
     from . import server as _server  # local import: avoids an import cycle
     # THE VERSION IS bl_info's. This op kept its own ADDON_VERSION tuple, and both copies sat at 0.1.0 from 0.3.0 to
     # 1.0.0. the release script's check_addon_version holds bl_info to the uplugin; reading it here keeps ping on the same
@@ -56,6 +59,8 @@ def op_ping(params):
         # can sit outside the write roots this Blender allows; the server reads this and makes it here instead
         "tempDir": {"python": __import__("tempfile").gettempdir(), "blender": bpy.app.tempdir or None},
         "python": sys.version.split()[0],
+        # WHERE A TOOL MAY SAVE (2026-12-25): nine of nine builds met this rule only at their first save, minutes in
+        "writeFolders": write_folders(wanted),
         "blendFile": bpy.data.filepath or None,
         "sceneName": bpy.context.scene.name if bpy.context.scene else None,
         "objectCount": len(bpy.data.objects),
@@ -155,8 +160,13 @@ def op_call_log(params):
     runPython, failed, unfinished, inBatch, byOp} - read from the WHOLE journal file, so a build's typed-vs-Python count
     is one call however long the build ran. pid picks another Blender's newest session (default: this one). With the
     disk half off it counts this Blender's memory, which holds the last 64 calls, and says so.
+
+    agent and since narrow any of these forms (2026-12-25), so one of several callers sharing a Blender can prove its own
+    counts: agent is the name a row carries (what the client calls itself, or MIF_AGENT where it is set; case ignored),
+    since a UTC time as the rows print it, or a number of seconds back. A summary's byAgent splits it by caller anyway.
     """
-    reject_unknown(params, {"limit", "disk", "writesOnly", "summary", "pid"}, "call_log")
+    reject_unknown(params, {"limit", "disk", "writesOnly", "summary", "pid", "agent", "since"}, "call_log",
+                   {"counts": "spelt summary:true - calls, typed, runPython and byOp of the whole session"})
     from_disk = take_bool(params, "disk", default=False)
     writes_only = take_bool(params, "writesOnly", default=False)
     summary = take_bool(params, "summary", default=False)
@@ -166,12 +176,21 @@ def op_call_log(params):
     if params.get("pid") is not None and not summary:
         raise MifOpError("pid goes with summary:true - it picks whose calls are counted; the rows of disk:true "
                          "already carry each call's pid")
+    agent = take(params, "agent", default=None, kind=str)
+    since = None
+    if params.get("since") is not None:
+        since = journal.parse_since(params["since"])
+        if since is None:
+            raise MifOpError("since is a UTC time as the rows print it (2026-12-25T14:03:00Z) or a number of seconds back, "
+                             "got %r." % (params["since"],))
+    filtered = {"filteredBy": {"agent": agent, "since": since}} if agent is not None or since is not None else {}
     if summary:
-        return _call_log_summary(params, writes_only, journal)
-    out = journal.status()
+        return dict(_call_log_summary(params, writes_only, journal, agent, since), **filtered)
+    out = dict(journal.status(), **filtered)
     if from_disk:
         calls, sessions, info = journal.read_disk()
         out.update(info)
+        calls = [c for c in calls if journal.keep_call(c, agent, since)]
         unfinished = [c for c in calls if not c["ended"]]
         bounded = dict(params)
         if bounded.get("limit") is None:
@@ -196,6 +215,8 @@ def op_call_log(params):
                 from . import ops_undo
                 row["undoToHere"] = ops_undo.plan_to_call(row.get("seq"))
             row["t"] = journal.iso(row["t"])
+            if not journal.keep_call(row, agent, since):
+                continue
             row.pop("summary", None)          # the UI's one-line form of args, which are here in full
             rows.append(row)
         calls, extra = limit_rows(rows, params, "calls", excludes=False)
@@ -204,7 +225,7 @@ def op_call_log(params):
     return out
 
 
-def _call_log_summary(params, writes_only, journal):
+def _call_log_summary(params, writes_only, journal, agent=None, since=None):
     """call_log {summary: true}: see op_call_log."""
     if writes_only or params.get("limit") is not None:
         raise MifOpError("summary:true answers counts, not rows - drop %s" % (
@@ -219,16 +240,19 @@ def _call_log_summary(params, writes_only, journal):
         rows = [r for r in journal.recent(None) if r.get("ok") is not None]
         sessions = [{"pid": me, "t": "memory", "blender": None, "port": None}]
         for r in rows:
-            r.update(pid=me, session="memory", ended=True)
+            r.update(pid=me, session="memory", ended=True, t=journal.iso(r["t"]))
+        held = len(rows)
+        rows = [r for r in rows if journal.keep_call(r, agent, since)]
         counts = journal.summarize_calls(rows, sessions, me)
         counts.update(sessionStarted=journal.iso(out["sessionStarted"]) if out.get("sessionStarted") else None,
-                      partial=out["totalCalls"] > len(rows))
+                      partial=out["totalCalls"] > held)
         out.update(source="memory", summary=counts)
         out["note"] = ("counted from memory, which holds this Blender's last %d calls - the disk half is off. partial:"
                        "true means earlier calls fell out of it." % journal.RING_CAPACITY)
         return out
     calls, sessions, info = journal.read_disk(None)
     out.update(info)
+    calls = [c for c in calls if journal.keep_call(c, agent, since)]
     counts = journal.summarize_calls(calls, sessions, pid)
     if counts is None:
         pids = sorted({s.get("pid") for s in sessions if s.get("pid") is not None})
@@ -495,6 +519,11 @@ def op_scene_info(params):
             "rests on (1 BU = %g uu) was verified under METRIC only -- an IMPERIAL scene "
             "is UNVERIFIED here." % (units.system, UU_PER_BU))
 
+    from .ops_viewport import clip_warning   # noqa: PLC0415 - op modules import ops_common at load, not each other
+    clip = clip_warning(scene)
+    if clip:
+        warnings.append(clip)
+
     # THE NAME IS SCENE-SCOPED AND THE COUNT IS FILE-SCOPED, and until set_current_scene existed
     # nothing could tell. Found 2026-09-20 the first time the active scene was switched through the
     # bridge: with the empty scene 'Shot_B' current, this op answered sceneName:'Shot_B' beside
@@ -626,13 +655,16 @@ def op_object_info(params):
     of their world bounds (unionBoundsWorld*). `frame` measures the bounds in another frame - an object (or "self"),
     {armature, bone}, {quaternion} or {euler}, its axes without scale - as boundsFrame*: a tilted head's height along
     its own up axis, a cube rotated 30 degrees measured in its own frame reading its edge lengths."""
-    reject_unknown(params, {"object", "name", "objects", "frame"}, "object_info")
+    reject_unknown(params, {"object", "name", "objects", "frame", "roundtrip"}, "object_info")
     name = take(params, "object", "name", required=True, kind=str)
     obj = get_object(name)
     rec = object_info(obj)
     pts = _world_points(obj)
     rec.update(_bounds_row(pts, "boundsWorld"))
     out = {"object": rec}
+    if take_bool(params, "roundtrip", default=False):
+        from .ops_mesh import roundtrip_mesh
+        out["roundtrip"] = roundtrip_mesh(obj)
     if params.get("frame") is not None:
         fm, shown = _info_frame(params["frame"], obj)
         inv = fm.inverted()
@@ -918,6 +950,15 @@ def _purge_note(purge, purged, purged_names, removed_count, op):
     return base
 
 
+def _count_kinds(entries):
+    """{'meshes': 12, ...} of 'type:name' entries."""
+    out = {}
+    for e in entries:
+        kind = e.partition(":")[0]
+        out[kind] = out.get(kind, 0) + 1
+    return dict(sorted(out.items(), key=lambda kv: (-kv[1], kv[0])))
+
+
 def _object_data_purge_note(purged_names, kept):
     """delete_object's word on its purge (scope "object_data"): what it took, and what it left without a user and kept."""
     if not purged_names and not kept:
@@ -1160,22 +1201,96 @@ PREVIEW = {"clear_scene": {"plan": _plan_clear_scene, "read": _read_clear_scene,
                            "noRollback": _CLEAR_NO_ROLLBACK}}
 
 
+def _collection_list(value):
+    """delete_object's collections: a name or a list of names, every one of them in the file - or refused naming the rest."""
+    names = [value] if isinstance(value, str) else value
+    if not isinstance(names, list) or not names or not all(isinstance(n, str) and n for n in names):
+        raise MifOpError("'collections' is a collection's name or a list of them, got %r. NOTHING was deleted." % (value,))
+    root = bpy.context.scene.collection if bpy.context.scene else None
+    out, missing = [], []
+    for n in names:
+        coll = bpy.data.collections.get(n)
+        if coll is None and root is not None and n == root.name:
+            raise MifOpError("'%s' is the scene's root collection - clear_scene empties a scene. NOTHING was deleted." % n)
+        (out if coll is not None else missing).append(coll if coll is not None else n)
+    if missing:
+        have = sorted(c.name for c in bpy.data.collections)
+        raise MifOpError("no collection named %s. This file has: %s%s. NOTHING was deleted." % (
+            ", ".join("'%s'" % n for n in missing), ", ".join(have[:25]) or "(none)", " ..." if len(have) > 25 else ""))
+    return out
+
+
+def delete_selection(params):
+    """(objects, missing names) delete_object's request reaches: object / objects by name, collections by what they and
+    their child collections hold; each object once. The op, the change cap's count and its precheck all read this."""
+    names = take(params, "objects")
+    colls = params.get("collections")
+    if names is None:
+        alone = colls is None
+        one = take(params, "object", "name", required=alone, kind=str)
+        names = [one] if one is not None else []
+    if not isinstance(names, list):
+        raise MifOpError("'objects' must be a list of object names")
+    bad = [n for n in names if not isinstance(n, str) or not n]
+    if bad:
+        raise MifOpError("'objects' holds %r, not an object name. NOTHING was deleted." % (bad[0],))
+    found, missing, seen = [], [], set()
+    for n in names:
+        if n in seen:
+            continue
+        seen.add(n)
+        obj = bpy.data.objects.get(n)
+        (missing if obj is None else found).append(n if obj is None else obj)
+    for coll in _collection_list(colls) if colls is not None else ():
+        for obj in coll.all_objects:
+            if obj.name not in seen:
+                seen.add(obj.name)
+                found.append(obj)
+    return found, missing
+
+
+def refuse_missing(params, found, missing):
+    """delete_object's refusal over names that are not in the file: every one of them, each with the present names nearest
+    to it (FOUND 2026-12-07: a six-name delete with several names gone refused naming only the first, and its list of
+    present names was cut off before any of the wanted ones). skipMissing passes them over."""
+    skip = take_bool(params, "skipMissing", default=False)
+    if not missing or skip:
+        return found, missing
+    from .ops_common import near_names
+    present = [o.name for o in bpy.data.objects]
+    rows = []
+    for n in missing[:40]:
+        near = near_names(n, present)
+        rows.append("'%s'%s" % (n, " (near: %s)" % ", ".join(near) if near else ""))
+    if len(missing) > 40:
+        rows.append("and %d more" % (len(missing) - 40))
+    raise MifOpError("%d of the %d requested object(s) are not in this file: %s. NOTHING was deleted. The file holds %d "
+                     "object(s)%s; skipMissing true deletes the %d that exist and reports the rest."
+                     % (len(missing), len(found) + len(missing), "; ".join(rows), len(present),
+                        "" if present else " (the scene is empty)", len(found)))
+
+
 def op_delete_object(params):
     """Delete one object or a list of them by name; purgeOrphans (default false) then removes only the object data they
-    leave without a user. A baked rigid body world losing a body has its bake freed."""
+    leave without a user. A baked rigid body world losing a body has its bake freed.
+
+    params:
+      object / name (str)          one object, by name
+      objects (list of names)      several; names that are not in the file refuse the call, all of them named
+      collections (name or list)   every object in these collections and their child collections (the collections stay)
+      skipMissing (bool)           default false. true deletes the names that exist and lists the rest in missing
+      purgeOrphans (bool)          default false. Also remove object data left without a user
+      summary (bool)               default false. true answers counts by type in place of every list of names
+    """
     # previewId is the change cap's commit (cap.PREVIEWABLE): server.py hands {previewId} alone to cap.take_commit, which
     # swaps in the stored request before this runs, so the op never reads it - it is listed so the declared contract
     # (describe_op, parity_check) matches what a caller sends, as every other previewed op lists it.
-    reject_unknown(params, {"object", "name", "objects", "purgeOrphans", "purge", "previewId"},
-                   "delete_object")
+    reject_unknown(params, {"object", "name", "objects", "collections", "skipMissing", "summary", "purgeOrphans", "purge",
+                            "previewId"}, "delete_object")
     purge = take_bool(params, "purgeOrphans", "purge", default=False)
-    names = take(params, "objects")
-    if names is None:
-        names = [take(params, "object", "name", required=True, kind=str)]
-    if not isinstance(names, list):
-        raise MifOpError("'objects' must be a list of object names")
-
-    targets = [get_object(n) for n in names]
+    summary = take_bool(params, "summary", default=False)
+    targets, missing = refuse_missing(params, *delete_selection(params))
+    types = {o.name: o.type for o in targets}
     # THE DATA A DELETE LEAVES HOLDS ITS NAME (FOUND 2026-11-09): delete_object(Cam_x) answered orphansKept 0, and the
     # camera data it left behind, with no user, still held 'Cam_x', so the rebuild's data came back 'Cam_x.001'. Read
     # before the delete, while the objects still say what their data is; reported only when not purged.
@@ -1189,7 +1304,20 @@ def op_delete_object(params):
                 left.append(d.name)
         except ReferenceError:
             continue
-    return {"removed": removed, "removedCount": len(removed),
+    skipped = {"missing": missing[:200], "missingCount": len(missing)} if missing else {}
+    if summary:
+        by_type = {}
+        for n in removed:
+            by_type[types.get(n, "JOINT")] = by_type.get(types.get(n, "JOINT"), 0) + 1
+        if missing:
+            skipped["missing"] = missing[:20]
+        return dict({"removedCount": len(removed),
+                     "removedByType": dict(sorted(by_type.items(), key=lambda kv: (-kv[1], kv[0]))),
+                     "dataLeftCount": len(left), "orphansPurged": purged, "orphansPurgedByType": _count_kinds(purged_names),
+                     "orphansKept": len(kept), "orphansKeptByType": _count_kinds(kept),
+                     "freedRigidBodyBakes": len(freed) or None, "rigidBodyBakesNotFreed": len(not_freed) or None,
+                     "jointsRemovedWithBodies": len(joints) or None, "summary": True}, **skipped)
+    return {"removed": removed, "removedCount": len(removed), **skipped,
             "dataLeft": left[:50] or None,
             "dataLeftNote": ("the object data %s now has no user and still holds its name until it is purged, so a new "
                              "object's data of that name is suffixed (the object itself gets the name). purgeOrphans:"
@@ -1293,13 +1421,7 @@ def op_run_python(params):
         raise MifOpError("'code' must be a string")
     teardown = _host_teardown(code)
     if teardown:
-        raise MifOpError(
-            "run_python refused, and NOTHING was run: the code calls %s, which stops MifBlender - its server exits, a "
-            "background Blender quits, and the next call has nothing to answer it (measured on 5.2.1: "
-            "read_factory_settings and read_factory_userpref disable every add-on, MifBlender with it). To start from "
-            "an empty scene, call bl_clear_scene (every object, orphans purged), or run "
-            "bpy.ops.wm.read_homefile(use_empty=True), which keeps the add-ons (measured: the server stays up). To "
-            "open a file, bl_open_file." % teardown)
+        raise MifOpError("run_python refused, and NOTHING was run: the code calls %s, %s" % (teardown, _TEARDOWN_WHY))
 
     fresh = take_bool(params, "fresh", default=False)
     limit = params.get("timeoutSeconds", RUN_PYTHON_TIMEOUT)
@@ -1328,7 +1450,9 @@ def op_run_python(params):
             with redirect_stdout(out_buf), redirect_stderr(err_buf):
                 dog.arm()
                 try:
-                    exec(compile(code, "<mifblender:run_python>", "exec"), namespace)  # noqa: S102
+                    program = compile(code, "<mifblender:run_python>", "exec")
+                    with _NestedCodeGuard():
+                        exec(program, namespace)  # noqa: S102
                 finally:
                     dog.disarm()
         except RunPythonTimeout:
@@ -1605,6 +1729,67 @@ class _Watchdog:
 # merely mentions one is not refused, and getattr(bpy.ops.wm, "read_factory_settings") is.
 _TEARDOWN_CALLS = ("read_factory_settings", "read_factory_userpref", "quit_blender")
 _ADDON_OFF_CALLS = ("addon_disable", "addon_remove")
+_TEARDOWN_WHY = (
+    "which stops MifBlender - its server exits, a "
+    "background Blender quits, and the next call has nothing to answer it (measured on 5.2.1: "
+    "read_factory_settings and read_factory_userpref disable every add-on, MifBlender with it). To start from "
+    "an empty scene, call bl_clear_scene (every object, orphans purged), or run "
+    "bpy.ops.wm.read_homefile(use_empty=True), which keeps the add-ons (measured: the server stays up). To "
+    "open a file, bl_open_file.")
+
+
+class HostTeardownRefused(RuntimeError):
+    """Code a script built from a string and was about to run would have stopped MifBlender."""
+
+
+# CODE RUN FROM A STRING IS READ WHEN IT IS COMPILED (2026-12-25). A build kept its own steps as text and ran them with
+# exec; one of them called read_factory_settings, which the reading of the outer script cannot see - the text is only
+# text there, and the same text in a script meant for another Blender is harmless. exec, eval, compile and runpy all pass
+# through the interpreter's "compile" audit event with the source, so while a script runs each one is read by the same
+# rule and refused before its first line. A module being imported is not a script's own text and is let through; so is
+# ast.parse, which runs nothing. An audit hook cannot be taken out again, so there is one, idle unless a guard is active.
+_NESTED_GUARD = {"depth": 0, "hooked": False, "busy": False, "tid": None}
+
+
+def _nested_code_hook(event, args):
+    if event != "compile" or not _NESTED_GUARD["depth"] or _NESTED_GUARD["busy"]:
+        return
+    if threading.get_ident() != _NESTED_GUARD["tid"]:
+        return
+    source = args[0] if args else None
+    if isinstance(source, (bytes, bytearray)):
+        source = bytes(source).decode("utf-8", "replace")
+    if not isinstance(source, str) or not any(w in source for w in _TEARDOWN_CALLS + _ADDON_OFF_CALLS):
+        return
+    frame, up = sys._getframe(1), 0
+    while frame is not None and up < 6:
+        name = frame.f_code.co_filename.replace("\\", "/")
+        if "importlib" in name or (name.endswith("/ast.py") and frame.f_code.co_name == "parse"):
+            return
+        frame, up = frame.f_back, up + 1
+    _NESTED_GUARD["busy"] = True                  # _host_teardown parses, which is a compile event of its own
+    try:
+        hit = _host_teardown(source)
+    finally:
+        _NESTED_GUARD["busy"] = False
+    if hit:
+        raise HostTeardownRefused("refused before it ran: code this script runs from a string calls %s, %s What the script "
+                                  "did before this line stays done." % (hit, _TEARDOWN_WHY))
+
+
+class _NestedCodeGuard:
+    """Active for the length of one run_python script."""
+
+    def __enter__(self):
+        if not _NESTED_GUARD["hooked"]:
+            sys.addaudithook(_nested_code_hook)
+            _NESTED_GUARD["hooked"] = True
+        _NESTED_GUARD["tid"] = threading.get_ident()
+        _NESTED_GUARD["depth"] += 1
+
+    def __exit__(self, *exc):
+        _NESTED_GUARD["depth"] -= 1
+        return False
 
 
 def _host_teardown(code):

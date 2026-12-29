@@ -235,7 +235,8 @@ def _influence_report(obj):
     """How many bones weight each vertex, and whether a root bone does (2026-11-20, for a game engine's skinning limits:
     Roblox allows 4 influences a vertex and none on the root). A bone influence is a vertex group, above zero, that names a
     bone of the armature the mesh's first Armature modifier points at; with no such armature every group counts and
-    armature is None. rootBones are that armature's bones with no parent."""
+    armature is None. rootBones are that armature's bones with no parent, the first 20 by name of rootBoneCount (a rig of
+    unparented bones listed all 300 of them)."""
     arm = next((m.object for m in obj.modifiers if m.type == "ARMATURE" and getattr(m, "object", None) is not None
                 and m.object.type == "ARMATURE"), None)
     bones = {b.name for b in arm.data.bones} if arm is not None else None
@@ -261,7 +262,7 @@ def _influence_report(obj):
     return {"armature": arm.name if arm is not None else None,
             "counted": "groups naming a bone of %s" % arm.name if arm is not None else "every vertex group",
             "maxPerVertex": top, "verticesAtMax": worst if top else [], "perVertex": {str(k): hist[k] for k in sorted(hist)},
-            "verticesOver4": over4, "rootBones": roots, "verticesOnRoot": on_root}
+            "verticesOver4": over4, "rootBones": roots[:20], "rootBoneCount": len(roots), "verticesOnRoot": on_root}
 
 
 def _weight_stats(entry):
@@ -1100,6 +1101,45 @@ def op_vertex_groups_from_bones(params):
     return {"object": obj.name, "groups": made}
 
 
+def _show_for_transfer(objs):
+    """Show what the transfer has to evaluate; answers the undo list for _hide_again. FOUND 2026-12-07: data transfer reads
+    nothing from a mesh hidden in the viewport, so a hidden source ended in "NO WEIGHTED VERTICES ... far apart" though
+    it lay on top of the destination. The object's own two hides are lifted for the call; a hide that is the
+    collection's is refused, since lifting it would show everything else in it."""
+    vl = bpy.context.view_layer
+    names = set(vl.objects.keys())
+    was = []
+    for ob in objs:
+        if ob.name not in names:
+            raise MifOpError("'%s' is in no collection the active view layer '%s' shows, so Blender does not evaluate it and "
+                             "a transfer reads nothing from it. NOTHING was changed." % (ob.name, vl.name))
+    for ob in objs:
+        row = (ob, ob.hide_viewport, ob.hide_get())
+        if ob.hide_viewport or row[2]:
+            was.append(row)
+            ob.hide_viewport = False
+            ob.hide_set(False)
+    if was:
+        vl.update()
+    blind = [ob.name for ob in objs if not ob.visible_get()]
+    if blind:
+        _hide_again(was)
+        raise MifOpError("%s hidden by a collection (hide_viewport or the eye), so Blender does not evaluate %s and a "
+                         "transfer would read or write nothing. Show the collection first (set_collection_visibility). "
+                         "NOTHING was changed." % (", ".join("'%s'" % n for n in blind) + (" is" if len(blind) == 1 else " are"),
+                                                   "it" if len(blind) == 1 else "them"))
+    return was
+
+
+def _hide_again(was):
+    for ob, viewport, eye in was:
+        if eye:
+            ob.hide_set(True)                 # before hide_viewport: a base that is not shown takes no hide_set
+        ob.hide_viewport = viewport
+    if was:
+        bpy.context.view_layer.update()
+
+
 def _rest_armatures(objs):
     """Put every armature deforming one of objs (an enabled Armature modifier) in REST pose and evaluate; returns
     [(armature object, pose_position it had)] for _restore_pose_positions, each armature data once."""
@@ -1311,6 +1351,7 @@ def op_transfer_weights(params):
     # the scene frame moved the source and the mapping followed the pose - exactly mirrored left/right meshes took
     # different weights (4,468 vs 4,493 vertices on one bone) while at REST they matched to the vertex. Every armature
     # deforming either mesh is put in REST for the transfer and its pose position put back after.
+    shown = _show_for_transfer([src, dst])
     rested = _rest_armatures([src, dst])
     snap = selection_snapshot()
     try:
@@ -1338,6 +1379,7 @@ def op_transfer_weights(params):
     finally:
         selection_restore(snap)
         _restore_pose_positions(rested)
+        _hide_again(shown)
 
     kept_as_before, removed_new, restored_outside_mask = [], [], 0
     if filtered:
@@ -1407,6 +1449,11 @@ def op_transfer_weights(params):
         "destinationGroupCountMoved": len(dst.vertex_groups) > groups_before,
         "restPose": _rest_pose_row(rested),
     }
+    if shown:
+        out["shownForTransfer"] = [ob.name for ob, _v, _e in shown]
+        out["shownNote"] = ("%s hidden in the viewport, which Blender does not evaluate, so the transfer would have read "
+                            "nothing: shown for the call and hidden again."
+                            % (", ".join("'%s'" % ob.name for ob, _v, _e in shown) + (" was" if len(shown) == 1 else " were")))
     if filtered:
         out["groupsTransferred"] = sorted(n for n in src_names if chosen is None or n in chosen)
         out["groupsKeptAsBefore"] = sorted(kept_as_before)
@@ -2213,24 +2260,33 @@ _SOLIDIFY_HOLLOW_NOTE = (
     "passes, and the cavity is gone for any later cut.")
 
 
+_SOLIDIFY_INWARD_NOTE = (
+    "the thickened sheet is a closed part facing inward, which mesh_quality gameReady fails: its thickness is negative or it "
+    "crosses itself at a tight fold. Look at boundsAfter, and set thickness, offset or use_even_offset.")
+
+
 def _inward_parts(obj):
-    """(closed parts facing inward, triangles) in what obj's stack evaluates to now; (0, 0) when it evaluates to no mesh."""
+    """(closed parts facing inward, triangles, closed parts) in what obj's stack evaluates to now; zeros when it evaluates
+    to no mesh. The closed count is what tells a second shell inside a closed mesh from an OPEN sheet whose own thickened
+    result winds inward (a fold tighter than its thickness), which was refused as "is closed"."""
     from .ops_mesh import _winding_scan   # noqa: PLC0415 - gameReady's own measure, so this cannot disagree with it
     deps = bpy.context.evaluated_depsgraph_get()
     ev = obj.evaluated_get(deps)
     try:
         mesh = ev.to_mesh()
     except RuntimeError:
-        return 0, 0
+        return 0, 0, 0
     if mesh is None:
-        return 0, 0
+        return 0, 0, 0
     bm = bmesh.new()
     try:
         bm.from_mesh(mesh)
         bm.edges.index_update()
         bm.faces.index_update()
         tris = sum(len(f.verts) - 2 for f in bm.faces)
-        return len(_winding_scan(bm)[1]), tris
+        parts = {}
+        inward = len(_winding_scan(bm, parts)[1])
+        return inward, tris, len({owner for owner in parts.values() if owner[1]})
     finally:
         bm.free()
         ev.to_mesh_clear()
@@ -2321,7 +2377,9 @@ def _copy_modifiers(params):
             if inward_before is not None:
                 inward_after = _inward_parts(t)
                 row["innerShells"] = max(0, inward_after[0] - inward_before[0]) or None
-                if row["innerShells"] and not hollow:
+                if row["innerShells"] and not inward_before[2]:
+                    row["innerShells"], row["inwardNote"] = None, _SOLIDIFY_INWARD_NOTE
+                elif row["innerShells"] and not hollow:
                     raise MifOpError(_SOLIDIFY_CLOSED % (t.name, row["innerShells"], inward_before[1], inward_after[1]))
             for nm in [n for tt, n in made if tt == t]:
                 row["made"].append({"name": nm, "type": _stack(t)[nm].type,
@@ -2508,11 +2566,13 @@ def op_add_modifier(params):
                 _modifier_move_op(obj)(modifier=mod.name, index=index)
             finally:
                 selection_restore(snap)
-        inner_shells = 0
+        inner_shells, inward_note = 0, None
         if inward_before is not None:
             inward_after = _inward_parts(obj)
             inner_shells = max(0, inward_after[0] - inward_before[0])
-            if inner_shells and not hollow:
+            if inner_shells and not inward_before[2]:
+                inner_shells, inward_note = 0, _SOLIDIFY_INWARD_NOTE
+            elif inner_shells and not hollow:
                 raise MifOpError(_SOLIDIFY_CLOSED % (obj.name, inner_shells, inward_before[1], inward_after[1]))
     except Exception:
         # CLEAN UP ON FAILURE, the same discipline decimate_mesh uses: a half-configured modifier
@@ -2600,6 +2660,7 @@ def op_add_modifier(params):
                  "unless useMeshModifiers is off. Call apply_modifier to bake it into the mesh."),
         "innerShells": inner_shells or None,
         "hollowNote": (_SOLIDIFY_HOLLOW_NOTE % inner_shells) if inner_shells else None,
+        "inwardNote": inward_note,
         # THE EVALUATED BOUNDS, local space, before and after - and a warning when the diagonal jumped past 2x either way
         "boundsBefore": bounds_before,
         "boundsAfter": bounds_after,

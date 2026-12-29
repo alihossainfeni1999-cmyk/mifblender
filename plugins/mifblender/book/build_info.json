@@ -1,6 +1,6 @@
 {
  "shared_words": 6178,
- "insert_words": 8167,
+ "insert_words": 8188,
  "slots": 90,
  "citations_applied": 0,
  "engine": "blender",
@@ -35,6 +35,6 @@
   "ch02_setting_up_and_session_cost.md",
   "ch03_the_rules_that_save_you.md"
  ],
- "addon_version": "1.5.7",
+ "addon_version": "1.5.8",
  "readme": "README.md"
 }

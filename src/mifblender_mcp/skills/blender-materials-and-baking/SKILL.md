@@ -33,7 +33,7 @@ Before you use a pack's tools for the first time, read that pack's traps in `TRA
 
 Call any of them with `mif_call('<tool>', {...})`, or find more with `find_tools('<words>')`. No pack needs enabling first: `mif_enable_pack` only adds a pack's tools to your own list, which rewrites the cached prompt on the next request.
 
-### Blender: Materials & Textures (`blender_materials`, 39 tools)
+### Blender: Materials & Textures (`blender_materials`, 38 tools)
 
 - `bl_add_procedural_texture`: Build a PROCEDURAL pattern into a Blender material and wire it where it is read
 - `bl_assign_material_to_faces`: Point a range of polygons at one of a Blender object's material SLOTS. ...
@@ -42,11 +42,10 @@ Call any of them with `mif_call('<tool>', {...})`, or find more with `find_tools
 - `bl_channel_pack_image`: Pack channels of several Blender images or constants into one data texture
 - `bl_create_image`: Make a blank Blender image datablock
 - `bl_create_material`: Create a Blender material with a Principled BSDF
-- `bl_create_texture`: Create a legacy Blender TEXTURE datablock
 - `bl_create_udim_image`: Load tile files {1001
 - `bl_derive_image_map`: Derive a HEIGHT, NORMAL or SPECULAR map from one Blender colour image
 - `bl_describe_material`: Read one Blender material in full
-- `bl_export_uv_layout`: Write a Blender mesh's UV layout to a PNG
+- `bl_export_uv_layout`: Write a Blender mesh's UV layout to a PNG, or a layered .psd to paint in
 - `bl_fix_normal_map`: Repair blobs in a Blender normal map
 - `bl_image_stats`: Describe a Blender image's pixels
 - `bl_import_pbr_texture_set`: Wire a folder of PBR maps into one Blender material in one call, each found by ...

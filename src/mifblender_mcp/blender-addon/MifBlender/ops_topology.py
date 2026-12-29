@@ -19,11 +19,13 @@ from __future__ import annotations
 
 import math
 import os
+import time
 
 import bmesh
 import bpy
 from mathutils import Matrix, Vector
 
+from .ops_common import own_layers
 from .ops_common import (remove_objects, MifOpError, finite_float, finite_floats, finite_int, get_object, mesh_counts, reject_unknown, require_editable, rnd,
                          material_slot_names, shared_data_note, take, take_bool, take_float, take_int, _open_collapsed_uvs,
                          triangulate_ngons)
@@ -3272,7 +3274,7 @@ def _multires_mesh(obj, mres):
         mres.show_viewport = True
         bpy.context.view_layer.update()
         dg = bpy.context.evaluated_depsgraph_get()
-        return bpy.data.meshes.new_from_object(obj.evaluated_get(dg), preserve_all_data_layers=True, depsgraph=dg)
+        return own_layers(bpy.data.meshes.new_from_object(obj.evaluated_get(dg), preserve_all_data_layers=True, depsgraph=dg))
     finally:
         for m, s in others:
             m.show_viewport = s
@@ -6049,10 +6051,15 @@ _REMESH_KEYS = ("object", "name", "mode", "targetFaces", "targetRatio", "targetE
                 "preserveBoundary", "preserveAttributes", "smoothNormals", "seed", "voxelSize", "adaptivity",
                 "fixPoles", "preserveVolume", "preserveVertexColors", "preserveFaceSets", "preserveMask", "capHoles",
                 "allowNewHoles", "excludeGroup", "boundaryCleanup", "fallback", "maxDeviation", "prepare",
-                "weldDistance", "allowOpen", "keepLargest")
+                "weldDistance", "allowOpen", "keepLargest", "decimateFirst", "maxInputFaces")
 _QUADRIFLOW_ONLY = ("targetRatio", "targetEdgeLength", "symmetry", "preserveSharp", "preserveBoundary",
                     "smoothNormals", "seed", "capHoles", "allowNewHoles", "excludeGroup", "boundaryCleanup",
-                    "fallback", "maxDeviation", "prepare", "weldDistance")
+                    "fallback", "maxDeviation", "prepare", "weldDistance", "decimateFirst", "maxInputFaces")
+# QUADRIFLOW ON A BIG INPUT (measured on 5.2.1, target 16,000): the solve grows with the input and with how rough it is, and
+# while it runs nothing else answers. A smooth voxel sphere of 189,654 faces took 13 s, 756,126 took 36 s and 1,123,638 took
+# 53 s (2026-12-25, 4 threads); a creature's shell took 17 s at 191,790 and over 300 s at 982,964 (2026-12-07).
+_QUADRIFLOW_INPUT_LIMIT = 400000
+_QUADRIFLOW_DECIMATE_TO = 100000                 # or twice the target, when that is more
 _CLEANUP_KEYS = ("sliverWidth", "planar", "relax")
 _SLIVER_PASSES = 8
 _VOXEL_ONLY = ("voxelSize", "adaptivity", "fixPoles", "preserveVolume", "preserveVertexColors", "preserveFaceSets",
@@ -6079,23 +6086,27 @@ _VOXEL_LEGACY = {"preserveVertexColors": "use_remesh_preserve_vertex_colors",
 
 def _mesh_shape_counts(me):
     """faces, vertices, triangles/quads/ngons, poles (valence 3 or 5+ off the boundary) and non-manifold edges."""
-    edge_faces = [0] * len(me.edges)
-    key_index = {e.key: e.index for e in me.edges}
-    for p in me.polygons:
-        for k in p.edge_keys:
-            edge_faces[key_index[k]] += 1
-    valence = [0] * len(me.vertices)
-    on_rim = [False] * len(me.vertices)
-    for e in me.edges:
-        for v in e.vertices:
-            valence[v] += 1
-            if edge_faces[e.index] != 2:
-                on_rim[v] = True
-    sides = [p.loop_total for p in me.polygons]
-    return {"faces": len(me.polygons), "vertices": len(me.vertices), "triangles": sides.count(3),
-            "quads": sides.count(4), "ngons": len(sides) - sides.count(3) - sides.count(4),
-            "poles": sum(1 for i, n in enumerate(valence) if not on_rim[i] and n != 4 and n > 0),
-            "nonManifoldEdges": sum(1 for n in edge_faces if n != 2)}
+    import numpy as np                                       # noqa: PLC0415 - a million faces: 4.5 s in Python, 0.1 here
+    n_e, n_v, n_f = len(me.edges), len(me.vertices), len(me.polygons)
+    ends, sides = np.empty(n_e * 2, dtype=np.int32), np.empty(n_f, dtype=np.int32)
+    me.edges.foreach_get("vertices", ends)
+    me.polygons.foreach_get("loop_total", sides)
+    edge_faces = _faces_per_edge(me)
+    valence = np.bincount(ends, minlength=n_v)
+    on_rim = np.zeros(n_v, dtype=bool)
+    on_rim[ends.reshape(-1, 2)[edge_faces != 2].reshape(-1)] = True
+    tris, quads = int((sides == 3).sum()), int((sides == 4).sum())
+    pole = ~on_rim & (valence != 4) & (valence > 0)
+    return {"faces": n_f, "vertices": n_v, "triangles": tris, "quads": quads, "ngons": n_f - tris - quads,
+            "poles": int(pole.sum()),
+            "nonManifoldEdges": int((edge_faces != 2).sum())}
+
+
+def _faces_per_edge(me):
+    import numpy as np                                       # noqa: PLC0415
+    of = np.empty(len(me.loops), dtype=np.int32)
+    me.loops.foreach_get("edge_index", of)
+    return np.bincount(of, minlength=len(me.edges))
 
 
 # compare_v3v3(a, b, 1e-4f) in Blender 5.0.0's check (object_remesh.cc, read 2026-11-25): an edge whose ends are within
@@ -6396,7 +6407,7 @@ def _decimate_to(obj, target):
         mod.ratio = ratio
         deps = bpy.context.evaluated_depsgraph_get()
         ev = obj.evaluated_get(deps)
-        tmp = bpy.data.meshes.new_from_object(ev, preserve_all_data_layers=True, depsgraph=deps)
+        tmp = own_layers(bpy.data.meshes.new_from_object(ev, preserve_all_data_layers=True, depsgraph=deps))
     finally:
         obj.modifiers.remove(mod)
     bm = bmesh.new()
@@ -6450,7 +6461,7 @@ def _voxel_open(obj, size, adapt, keep_largest):
         try:
             deps.update()
             ev = obj.evaluated_get(deps)
-            tmp = bpy.data.meshes.new_from_object(ev, preserve_all_data_layers=True, depsgraph=deps)
+            tmp = own_layers(bpy.data.meshes.new_from_object(ev, preserve_all_data_layers=True, depsgraph=deps))
         finally:
             for m in others:
                 m.show_viewport = True
@@ -6666,6 +6677,44 @@ def _remesh_parse(params, obj):
     return cfg
 
 
+def _remesh_decimated(params, obj, cfg, faces, began):
+    """remesh_mesh QUADRIFLOW with decimateFirst: collapse to `faces`, then the ordinary call, and the input put back if
+    that is refused."""
+    me = obj.data
+    given = _mesh_shape_counts(me)
+    backup = own_layers(me.copy())
+    keep = True
+    try:
+        # COLLAPSE works in triangles, so a share of the FACES of a quad mesh leaves up to twice as many: asked in triangles
+        me.calc_loop_triangles()
+        got = _decimate_to(obj, max(4, faces * len(me.polygons) / max(1, len(me.loop_triangles))))
+        took = time.time() - began
+        # a ratio or an edge length was worked out against the input as given; the solver gets the same face count
+        rest = {k: v for k, v in params.items() if k not in ("decimateFirst", "targetRatio", "targetEdgeLength")}
+        rest.update(targetFaces=cfg["qf"]["target_faces"], maxInputFaces=max(got, faces))
+        try:
+            out = op_remesh_mesh(rest)
+        except MifOpError as exc:
+            bm = bmesh.new()
+            try:
+                bm.from_mesh(backup)
+                bm.to_mesh(me)
+            finally:
+                bm.free()
+            me.update()
+            raise MifOpError("after decimateFirst brought %d faces to %d: %s The input was put back."
+                             % (given["faces"], got, exc)) from None
+        keep = False
+    finally:
+        bpy.data.meshes.remove(backup)
+        if keep:
+            bpy.context.view_layer.update()
+    out.update(before=given, inputFaces=given["faces"], seconds=round(time.time() - began, 2),
+               decimatedFirst={"facesBefore": given["faces"], "facesAfter": got, "seconds": round(took, 2),
+                               "solvedFaces": out["inputFaces"]})
+    return out
+
+
 def op_remesh_mesh(params):
     """Remesh a mesh in place: QUADRIFLOW to a target face count, ratio or edge length, or VOXEL with the voxel
     operator's own options - fix poles, preserve volume, keep vertex colors, face sets and mask.
@@ -6711,7 +6760,15 @@ def op_remesh_mesh(params):
     {sliverWidth, planar, relax} then works on the open edges: faces on one narrower than sliverWidth (area / longest
     edge, object space) are dropped, up to 8 passes; planar puts each boundary loop on its own best-fit plane (true) or
     on {point, normal}, and relax smooths it there that many passes. Its block reports what was dropped and each loop's
-    distance off its plane before and after. Neither a density weight nor guide loops reach Blender's QuadriFlow: the
+    distance off its plane before and after.
+
+    A BIG INPUT (QUADRIFLOW, 2026-12-25). Above maxInputFaces (default 400,000 faces) the call is refused, since the solve
+    holds Blender for minutes and nothing else answers; decimateFirst true collapses the input to 100,000 faces first
+    (twice the target when that is more)
+    (decimatedFirst {facesBefore, facesAfter, seconds}), and puts it back if the solve is refused. inputFaces and seconds
+    are in every reply.
+
+    Neither a density weight nor guide loops reach Blender's QuadriFlow: the
     operator takes no density field, and preserveSharp finds its own feature edges from the angles - a ring of edges
     marked sharp on a sphere kept 5 vertices on it, against 2 unmarked (5.0.1).
     """
@@ -6726,6 +6783,20 @@ def op_remesh_mesh(params):
         raise MifOpError("'%s' has a Multires modifier, whose levels are bound to the base topology. NOTHING was "
                          "changed." % obj.name)
     cfg = _remesh_parse(params, obj)
+    began = time.time()
+    decimate_first = take_bool(params, "decimateFirst", default=False)
+    limit = take_int(params, "maxInputFaces", default=_QUADRIFLOW_INPUT_LIMIT)
+    if limit < 1:
+        raise MifOpError("maxInputFaces is a face count above 0, got %d. NOTHING was changed." % limit)
+    if cfg["mode"] == "QUADRIFLOW" and len(me.polygons) > limit:
+        first_to = min(max(_QUADRIFLOW_DECIMATE_TO, 2 * cfg["qf"]["target_faces"]), limit)
+        if not decimate_first:
+            raise MifOpError("'%s' has %d faces, and QuadriFlow is held to %d: measured, a shell of 983,000 faces ran over "
+                             "5 minutes with nothing else answering, where 192,000 took 17 s. Pass decimateFirst true "
+                             "(collapses it to %d first and says so), decimate it yourself (decimate_mesh COLLAPSE), or "
+                             "raise maxInputFaces and give the call a long timeout. NOTHING was changed."
+                             % (obj.name, len(me.polygons), limit, first_to))
+        return _remesh_decimated(params, obj, cfg, first_to, began)
     # READ BEFORE THE REMESH, NOT BEHIND `opened > 0 and`: there a malformed value was refused only when QuadriFlow opened
     # a hole - after the remesh had run - and accepted on every call where it did not.
     allow_new_holes = take_bool(params, "allowNewHoles", default=False)
@@ -6756,7 +6827,7 @@ def op_remesh_mesh(params):
                              "- it would answer only CANCELLED. Fix them first (clean_mesh, recalcNormals). NOTHING "
                              "was changed." % (obj.name, blockers["edgesOnThreeOrMoreFaces"], blockers["flippedEdges"],
                                                blockers["wireEdges"], blockers["edges"][:10]))
-        backup = me.copy()
+        backup = own_layers(me.copy())
         pre = {"zeroLengthEdgesCollapsed": 0}
         if blockers["zeroLengthEdges"]:
             # ZERO-LENGTH EDGES ARE COLLAPSED, not refused: they are what a fine voxel remesh leaves, nothing can be
@@ -6975,7 +7046,7 @@ def op_remesh_mesh(params):
     else:
         old = {k: getattr(me, k) for k in cfg["props"]}
         target = cfg.get("voxelTarget")
-        original = me.copy() if target is not None else None
+        original = own_layers(me.copy()) if target is not None else None
         attempts, final = [], False
         try:
             while True:
@@ -7043,7 +7114,8 @@ def op_remesh_mesh(params):
                             withinTolerance=abs(got - target) <= _VOXEL_TARGET_TOL * target)
     bpy.context.view_layer.update()
     after = _mesh_shape_counts(obj.data)
-    out = {"object": obj.name, "mode": cfg["mode"], "settings": settings, "before": before, "after": after}
+    out = {"object": obj.name, "mode": cfg["mode"], "settings": settings, "before": before, "after": after,
+           "inputFaces": before["faces"], "seconds": round(time.time() - began, 2)}
     if cfg["mode"] == "VOXEL" and open_edges:
         out["note"] = ("the input was open (%d open edges, %d non-manifold in all); the voxel pass closed it: %d open and "
                        "%d non-manifold edges are left" % (open_edges, before["nonManifoldEdges"],
@@ -7110,11 +7182,7 @@ def op_remesh_mesh(params):
 
 def _boundary_edge_count(me):
     """Edges on exactly one face."""
-    count = {}
-    for p in me.polygons:
-        for k in p.edge_keys:
-            count[k] = count.get(k, 0) + 1
-    return sum(1 for n in count.values() if n == 1)
+    return int((_faces_per_edge(me) == 1).sum())
 
 
 # --------------------------------------------------------------------------------------------- set_face_sets

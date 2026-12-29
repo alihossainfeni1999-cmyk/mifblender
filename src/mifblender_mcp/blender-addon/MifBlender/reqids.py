@@ -91,16 +91,20 @@ def _prune(now):
                     break
 
 
+# kit local begin - The background sentry needs a lookup that cannot start a call.
 def begin(rid, endpoint, params, agent=None, *, running_only=False):
     """Return an existing answer or register a new call. The background sentry uses running_only
     to inspect in-flight ids under the same lock, leaving every other frame for the main loop."""
+    # kit shared lookup
     now = time.monotonic()
     key = digest(endpoint, params)
     with _LOCK:
         _prune(now)
         rec = _RECORDS.get(rid)
+        # kit local sentry - Leave new and finished calls for the main loop.
         if running_only and (rec is None or rec["done"]):
             return None
+        # kit shared replay
         if rec is None:
             _RECORDS[rid] = {"endpoint": endpoint, "agent": agent, "digest": key, "startedAt": now,
                              "startedUtc": time.time(), "done": False}
@@ -160,7 +164,9 @@ def end(rid, body, response):
 
 
 def end_unsent(rid, response):
+    # kit local job
     """end() for a reply nobody will frame - a window Blender's job that finished after its waiter gave up."""
+    # kit shared unsent
     if not rid:
         return
     try:
@@ -196,12 +202,14 @@ def status(rid, include=False):
         _prune(now)
         rec = _RECORDS.get(rid)
         if rec is None:
+            # kit local unknown - The journal is available through the host's call log.
             out.update(state="unknown",
                        note="this Blender has no record of that id: the call never reached it, ran nothing (its caller "
                             "had stopped waiting, or it was cancelled before it started), finished more than %.0f s "
                             "ago, or Blender has restarted since (records are in memory; the call journal's start "
                             "records are on disk - bl_call_log disk=true). Read the target the call would have changed "
                             "to settle it." % KEEP_SECONDS)
+            # kit shared status
             return out
         out.update(requestEndpoint=rec["endpoint"], startedAt=_iso(rec["startedUtc"]))
         if rec.get("agent"):
@@ -223,6 +231,7 @@ def status(rid, include=False):
     return out
 
 
+# kit local validation - The add-on validates parameters here and raises its own operation errors.
 def answer_status(params):
     """request_status as the socket thread answers it (server._handle_client), so it is read while the main thread is
     still inside the call it asks about. ops_scene.op_request_status is the op-table entry. Changes nothing."""

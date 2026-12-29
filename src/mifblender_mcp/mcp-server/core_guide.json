@@ -1,0 +1,102 @@
+{
+ "use": "Each row is one mif_call input. Pick the calls you need. Replace sample names, paths and IDs with values from a read. Check the target and write mode before editing.",
+ "loop": "Read, change, read back. Record the starting value, make one change, then repeat the read on the same target. Compare the actual value with the requested one. Check persistence separately.",
+ "failure": "Stop on error or ok:false. Read the reason and inspect the target before retrying. A failed call may have changed it. Missing ok alone is no failure. Check warnings and partial results even on ok:true. verified:false means the effect is unproven. Missing verified gives no proof either. An empty result cannot confirm the edit.",
+ "preview": "To use these preview tools, include <backend> in MIF_PREVIEW_BACKENDS and restart the server.",
+ "pages": {
+  "blender": {
+   "units": "Blender units, right-handed, +Z up. Check unitSettings for scene scale. Locations are [x,y,z], rotations are radians. A cube's size is its full edge.",
+   "workflow": "Start with status and check writeFolders. Inspect the open file, selection and existing names. Use the actual name returned by creation. Compare the object transform and bounds after moving it. Check mesh quality before delivery. Saving normally writes a copy. Check filepath, sessionFilepath and purgedOrphans.",
+   "calls": [
+    {
+     "tool": "bl_status",
+     "args": {
+      "echo": "ready"
+     }
+    },
+    {
+     "tool": "bl_scene_info",
+     "args": {
+      "limit": 20
+     }
+    },
+    {
+     "tool": "bl_list_objects",
+     "args": {
+      "object_type": "MESH",
+      "limit": 20
+     }
+    },
+    {
+     "tool": "bl_describe_op",
+     "args": {
+      "op": "create_primitive"
+     }
+    },
+    {
+     "tool": "bl_create_primitive",
+     "args": {
+      "kind": "cube",
+      "name": "Block",
+      "size": 1.0
+     }
+    },
+    {
+     "tool": "bl_object_info",
+     "args": {
+      "object_name": "Block"
+     }
+    },
+    {
+     "tool": "bl_transform_object",
+     "args": {
+      "object": "Block",
+      "location": [
+       0,
+       0,
+       0.5
+      ]
+     }
+    },
+    {
+     "tool": "bl_object_info",
+     "args": {
+      "object_name": "Block"
+     }
+    },
+    {
+     "tool": "bl_mesh_quality",
+     "args": {
+      "object": "Block",
+      "summary": true
+     }
+    },
+    {
+     "tool": "bl_list_materials",
+     "args": {
+      "limit": 20
+     }
+    },
+    {
+     "tool": "bl_duplicate_object",
+     "args": {
+      "object": "Block",
+      "suffix": "_copy",
+      "offset": [
+       2,
+       0,
+       0
+      ]
+     }
+    },
+    {
+     "tool": "bl_save_file",
+     "args": {
+      "filepath": "<approved folder>/blocks.blend",
+      "overwrite": false
+     }
+    }
+   ]
+  }
+ }
+}

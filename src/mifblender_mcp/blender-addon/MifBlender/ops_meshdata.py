@@ -15,7 +15,8 @@ import math
 
 import bpy
 
-from .ops_common import (MifOpError, abs_output_path, check_output_path, file_before, finite_floats, finite_int,
+from .ops_common import own_layers
+from .ops_common import (MifOpError, abs_output_path, check_output_path, face_selection, file_before, finite_floats, finite_int,
                          assign_id_name, get_object, move_modifier_first, reject_unknown,
                          remove_objects, replaced_fields, require_editable, shared_data_note, take, take_bool,
                          take_float, take_int)
@@ -149,7 +150,7 @@ def _cn_build_proxy(obj, spec, tail):
             avg = sum((co[j] for j in ns), Vector()) / len(ns)
             new[i] = co[i].lerp(avg, f)
         co = new
-    pm = me.copy()
+    pm = own_layers(me.copy())
     pm.name = name
     for v, p in zip(pm.vertices, co):
         v.co = p
@@ -1531,7 +1532,7 @@ def vertex_group_clash(name, groups, attribute=None):
                "and which one is not measured on this build")
     if (build == ((5, 2, 1), b"9e2066aef7ef") and attribute is not None
             and (attribute.domain, attribute.data_type) == ("POINT", "FLOAT")):
-        readers = "Cycles Attribute (Fac) = vertex group, Geometry Nodes Named Attribute (Float) = vertex group"
+        readers = "EEVEE and Cycles Attribute (Fac) = vertex group, Geometry Nodes Named Attribute (Float) = vertex group"
     return {"nameClash": {"attribute": name, "vertexGroup": name},
             "warning": ("'%s' is also a vertex group on this object. %s - write the attribute under another name "
                         "(or rename the group) so each is read for certain." % (name, readers))}
@@ -2156,7 +2157,165 @@ def op_read_mesh_data(params):
 
 
 # --------------------------------------------------------------------------------------------- set_mesh_vertices
-_SV_KEYS = ("object", "vertices", "file", "space", "shapeKey", "tolerance", "dryRun", "riders")
+_SV_KEYS = ("object", "vertices", "file", "space", "shapeKey", "tolerance", "dryRun", "riders", "surface")
+_SURFACE_KEYS = {"faces", "vertices", "order", "creases", "keepBorder", "strength"}
+_CREASE_KEYS = {"line", "depth", "halfWidth"}
+
+
+def _surface_ask(raw, obj, mw, tail):
+    """The `surface` block read and checked: (vertex indices, order, creases, strength, fixed vertices)."""
+    if not isinstance(raw, dict) or set(raw) - _SURFACE_KEYS:
+        raise MifOpError("surface is {%s}, got %r. %s" % (", ".join(sorted(_SURFACE_KEYS)), raw, tail))
+    mesh = obj.data
+    if (raw.get("faces") is None) == (raw.get("vertices") is None):
+        raise MifOpError("surface takes faces or vertices, one of them: the part to lay on the fitted surface. %s" % tail)
+    if raw.get("faces") is not None:
+        faces = face_selection(raw["faces"], obj, "surface.faces", tail)
+        ids = sorted({v for i in faces for v in mesh.polygons[i].vertices})
+    else:
+        ids = raw["vertices"]
+        if not isinstance(ids, (list, tuple)) or not ids or any(
+                isinstance(i, bool) or not isinstance(i, int) or not 0 <= i < len(mesh.vertices) for i in ids):
+            raise MifOpError("surface.vertices is a list of vertex indices of '%s' (it has %d). %s"
+                             % (obj.name, len(mesh.vertices), tail))
+        ids = sorted(set(ids))
+        inside = set(ids)
+        faces = [p.index for p in mesh.polygons if all(v in inside for v in p.vertices)]
+        if not faces:
+            raise MifOpError("surface.vertices holds no whole face of '%s', so there is no outward side to press from and a "
+                             "line of points fits any surface. Name faces, or every corner of some. %s" % (obj.name, tail))
+    order = take_int(raw, "order", default=2)
+    if order not in (1, 2):
+        raise MifOpError("surface.order is 1 (a plane) or 2 (a quadratic), got %r. %s" % (order, tail))
+    need = 3 if order == 1 else 6
+    if len(ids) < need:
+        raise MifOpError("surface.order %d needs at least %d vertices, got %d. %s" % (order, need, len(ids), tail))
+    strength = take_float(raw, "strength", default=1.0)
+    if not 0.0 < strength <= 1.0:
+        raise MifOpError("surface.strength is above 0 and at most 1 (how far each vertex goes to the surface). %s" % tail)
+    rows = raw.get("creases") or []
+    if not isinstance(rows, (list, tuple)):
+        raise MifOpError("surface.creases is a list of {line, depth, halfWidth}. %s" % tail)
+    creases = []
+    for n, c in enumerate(rows):
+        if not isinstance(c, dict) or set(c) - _CREASE_KEYS or set(_CREASE_KEYS) - set(c):
+            raise MifOpError("surface.creases[%d] is {line: [[x, y, z], [x, y, z]], depth, halfWidth}, got %r. %s" % (n, c, tail))
+        line = c["line"]
+        if not isinstance(line, (list, tuple)) or len(line) != 2 or not all(
+                isinstance(p, (list, tuple)) and len(p) == 3 for p in line):
+            raise MifOpError("surface.creases[%d].line is two points, got %r. %s" % (n, line, tail))
+        pts = [finite_floats(list(p), "surface.creases line") for p in line]
+        depth, half = take_float(c, "depth"), take_float(c, "halfWidth")
+        if depth is None or not math.isfinite(depth) or depth == 0.0 or half is None or not (math.isfinite(half) and half > 0.0):
+            raise MifOpError("surface.creases[%d] needs a depth other than 0 (above 0 presses in, below 0 raises) and a "
+                             "halfWidth above 0. %s" % (n, tail))
+        creases.append((pts, depth, half))
+    keep = take_bool(raw, "keepBorder", default=False)
+    held = set()
+    if keep:
+        chosen, inside = set(faces), set(ids)
+        for p in mesh.polygons:
+            if p.index not in chosen:
+                held |= inside & set(p.vertices)
+    return ids, faces, order, creases, strength, held
+
+
+def _surface_rows(obj, raw, co, world, tail):
+    """(every vertex's new local position, a report, a check run on the written positions) for `surface`: the chosen
+    vertices moved along the fit's own normal onto a plane or quadratic fitted to them by least squares, then pressed in by
+    each crease's cosine profile. Lengths are world units when `world`, so a scaled object still gets its millimetres."""
+    import numpy as np                                       # noqa: PLC0415
+    mw = np.array(obj.matrix_world if world else [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]], dtype=np.float64)
+    ids, faces, order, creases, strength, held = _surface_ask(raw, obj, mw, tail)
+    pts = co[ids] @ mw[:3, :3].T + mw[:3, 3]
+    mid = pts.mean(axis=0)
+    _u, _s, axes = np.linalg.svd(pts - mid, full_matrices=False)
+    normal = np.zeros(3)
+    for i in faces:
+        ring = co[list(obj.data.polygons[i].vertices)] @ mw[:3, :3].T
+        normal += np.cross(ring - ring[0], np.roll(ring, -1, axis=0) - ring[0]).sum(axis=0)
+    if faces and np.dot(axes[2], normal) < 0.0:
+        axes = np.array([axes[1], axes[0], -axes[2]])
+    if np.linalg.det(axes) < 0.0:
+        axes[0] = -axes[0]
+    size = float(np.abs((pts - mid) @ axes.T)[:, :2].max()) or 1.0
+
+    def terms(uv):
+        u, v = uv[:, 0] / size, uv[:, 1] / size
+        one = np.ones(len(u))
+        return np.stack([one, u, v] + ([u * u, u * v, v * v] if order == 2 else []), axis=1)
+    flat = (pts - mid) @ axes.T
+    coef, _r, rank, _sv = np.linalg.lstsq(terms(flat[:, :2]), flat[:, 2], rcond=None)
+    if rank < (3 if order == 1 else 6):
+        raise MifOpError("the chosen vertices lie along a line (or on too few points), so no surface of order %d fits them. %s"
+                         % (order, tail))
+
+    def slope(uv):
+        """The fitted surface's unit normal at each point, in the fit's own axes."""
+        u, v = uv[:, 0] / size, uv[:, 1] / size
+        c = np.concatenate([coef, np.zeros(6 - len(coef))])
+        n = np.stack([-(c[1] + 2 * c[3] * u + c[4] * v) / size, -(c[2] + c[4] * u + 2 * c[5] * v) / size, np.ones(len(u))], axis=1)
+        return n / np.linalg.norm(n, axis=1)[:, None]
+
+    def offs(p):
+        """Signed distance from the fitted surface along its normal, to first order."""
+        q = (p - mid) @ axes.T
+        return (q[:, 2] - terms(q[:, :2]) @ coef) * slope(q[:, :2])[:, 2]
+    before = offs(pts)
+    on = flat.copy()
+    on[:, 2] = terms(flat[:, :2]) @ coef
+    press = np.zeros(len(ids))
+    near = []
+    for line, depth, half in creases:
+        a, b = ((np.array(p) - mid) @ axes.T for p in line)
+        ab = (b - a)[:2]
+        ln = float(ab @ ab)
+        t = np.clip(((on[:, :2] - a[:2]) @ ab) / ln, 0.0, 1.0) if ln > 0.0 else np.zeros(len(ids))
+        d = np.linalg.norm(on[:, :2] - (a[:2] + t[:, None] * ab), axis=1)
+        press += np.where(d < half, depth * 0.5 * (1.0 + np.cos(np.pi * np.minimum(d / half, 1.0))), 0.0)
+        near.append(d)
+    goal = on - slope(on[:, :2]) * press[:, None]
+    goal = flat + (goal - flat) * strength
+    if held:
+        fixed = np.array([i in held for i in ids])
+        goal[fixed] = flat[fixed]
+    world_goal = goal @ axes + mid
+    inv = np.linalg.inv(mw)
+    new = co.copy()
+    new[ids] = world_goal @ inv[:3, :3].T + inv[:3, 3]
+    free = np.array([i not in held for i in ids])
+
+    def check(co_now):
+        p = co_now[ids] @ mw[:3, :3].T + mw[:3, 3]
+        d = offs(p)
+        left = (d + press)[free]
+        report = {"vertices": len(ids), "order": order, "heldBorder": len(held),
+                  "outward": [round(float(x), 6) for x in axes[2]],
+                  "residualBefore": {"rms": round(float(np.sqrt((before ** 2).mean())), 7),
+                                     "max": round(float(np.abs(before).max()), 7)},
+                  "residualAfter": {"rms": round(float(np.sqrt((left ** 2).mean())), 7) if len(left) else 0.0,
+                                    "max": round(float(np.abs(left).max()), 7) if len(left) else 0.0},
+                  "units": "world units" if world else "the object's local units"}
+        rows = []
+        for (_line, depth, half), dist in zip(creases, near):
+            hit = dist < half
+            row = {"depth": depth, "halfWidth": half, "vertices": int(hit.sum()),
+                   "nearestVertexToLine": round(float(dist.min()), 6)}
+            if hit.any():
+                k = np.nonzero(hit)[0]
+                deep = k[np.argmin(d[k])] if depth > 0 else k[np.argmax(d[k])]
+                row.update(depthRead=round(-float(d[deep]), 6), atVertex=int(ids[deep]))
+                if abs(row["depthRead"] - depth) > 0.1 * abs(depth):
+                    row["note"] = ("no vertex on the line reads the full depth: the nearest is %.4g from it (or the border is "
+                                   "held, or creases overlap). Cut an edge along the line first (knife or loop cut)"
+                                   % row["nearestVertexToLine"])
+            else:
+                row["note"] = "no chosen vertex is within halfWidth of the line, so nothing was pressed"
+            rows.append(row)
+        if rows:
+            report["creases"] = rows
+        return report
+    return new, check
 
 
 def riders_parse(params, obj, tail):
@@ -2256,7 +2415,16 @@ def _set_mesh_vertices_core(params):
     params:
       object (str, required)   a MESH in object mode
       vertices [[x, y, z]]     one position per vertex, in vertex order; or
-      file (str)               a .json / .npz in read_mesh_data's shape (its space and its faces are checked)
+      file (str)               a .json / .npz in read_mesh_data's shape (its space and its faces are checked); or
+      surface {faces | vertices, order, creases, keepBorder, strength}   work the positions out here (2026-12-25): the
+                               chosen part (faces in any shape separate_mesh takes, or vertex indices) laid on the plane
+                               (order 1) or quadratic (order 2, default) that fits it best, moved along that surface's
+                               normal; then creases [{line [[x,y,z],[x,y,z]], depth, halfWidth}] pressed in (depth below 0:
+                               raised) with a cosine profile across the line. keepBorder true leaves the vertices shared
+                               with other faces; strength (1) goes part of the way. Points and lengths are in `space`
+                               (WORLD: millimetres stay millimetres on a scaled object). Reply surface: the residual
+                               before and after, and each crease's depth read back off the mesh. A dented door panel
+                               flattened and a shallow stamping took an outside script (2026-12-07)
       space (str)              LOCAL (default) or WORLD - the frame `vertices` are in; a file says its own
       shapeKey (str)           write that shape key's positions instead of the base mesh's. Required on a mesh with
                                shape keys: under a Basis, base positions change nothing that draws
@@ -2275,9 +2443,9 @@ def _set_mesh_vertices_core(params):
     obj = get_object(take(params, "object", "name", required=True, kind=str), want_mesh=True)
     require_editable(obj, "changed")
     mesh = obj.data
-    given = [k for k in ("vertices", "file") if params.get(k) is not None]
+    given = [k for k in ("vertices", "file", "surface") if params.get(k) is not None]
     if len(given) != 1:
-        raise MifOpError("pass vertices (a list) or file (read_mesh_data's .json / .npz), one of them. %s" % tail)
+        raise MifOpError("pass vertices (a list), file (read_mesh_data's .json / .npz) or surface, one of them. %s" % tail)
     tol = take_float(params, "tolerance", default=1e-6)
     if tol < 0:
         raise MifOpError("tolerance is a distance, 0 or more. %s" % tail)
@@ -2296,6 +2464,13 @@ def _set_mesh_vertices_core(params):
         space = str(take(params, "space", default="LOCAL", kind=str)).upper()
         if space not in _RM_SPACES:
             raise MifOpError("space is LOCAL or WORLD, got %r. %s" % (params.get("space"), tail))
+    surface_check = None
+    if params.get("surface") is not None:
+        kb = (mesh.shape_keys.key_blocks.get(str(params.get("shapeKey"))) if mesh.shape_keys is not None else None)
+        co = np.empty(nv * 3, dtype=np.float64)
+        (kb.data if kb is not None else mesh.vertices).foreach_get("co", co)
+        fitted, surface_check = _surface_rows(obj, params["surface"], co.reshape(nv, 3), space == "WORLD", tail)
+        rows, space = fitted.tolist(), "LOCAL"
     if not isinstance(rows, list):
         raise MifOpError("vertices must be a list of [x, y, z]. %s" % tail)
     if len(rows) != nv:
@@ -2382,6 +2557,9 @@ def _set_mesh_vertices_core(params):
         out.update(shared_data_note(obj))
     else:
         out["written"] = False
+    if surface_check is not None:
+        out["space"] = str(params.get("space") or "LOCAL").upper()
+        out["surface"] = surface_check(new if dry else back.reshape(nv, 3))
     return out
 
 
@@ -3293,7 +3471,7 @@ def op_retopo_regions(params):
     scratch = []
     try:
         tris = sum(len(f) - 2 for f in s_faces)
-        work = bpy.data.objects.new("_mif_retopo_work", me.copy())
+        work = bpy.data.objects.new("_mif_retopo_work", own_layers(me.copy()))
         scratch.append(work)
         bpy.context.scene.collection.objects.link(work)
         work.matrix_world = src.matrix_world
@@ -3301,7 +3479,7 @@ def op_retopo_regions(params):
         dec.decimate_type = "COLLAPSE"
         dec.ratio = max(1e-4, min(1.0, (target / 2.0) / max(1, tris)))
         dg = bpy.context.evaluated_depsgraph_get()
-        low = bpy.data.meshes.new_from_object(work.evaluated_get(dg))
+        low = own_layers(bpy.data.meshes.new_from_object(work.evaluated_get(dg)))
         bm = bmesh.new()
         bm.from_mesh(low)
         bmesh.ops.join_triangles(bm, faces=bm.faces[:], angle_face_threshold=math.radians(40),
@@ -3319,7 +3497,7 @@ def op_retopo_regions(params):
         wrap.wrap_method = "NEAREST_SURFACEPOINT"
         wrap.target = src
         dg = bpy.context.evaluated_depsgraph_get()
-        out_me = bpy.data.meshes.new_from_object(work2.evaluated_get(dg))
+        out_me = own_layers(bpy.data.meshes.new_from_object(work2.evaluated_get(dg)))
         assign_id_name(out_me, name, bpy.data.meshes)      # a taken name never renames its holder
     finally:
         meshes = [ob.data for ob in scratch]

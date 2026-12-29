@@ -468,7 +468,10 @@ def _format_pass(tmp, sources, files):
                                  else "the formatter would add lines here"})
     out = {"ok": True, "formatter": os.path.basename(cmd[-1]), "exitCode": p.returncode, "count": len(findings),
            "clean": not findings, "findings": findings[:2000]}
-    said = [x.strip() for x in ((p.stdout or "") + "\n" + (p.stderr or "")).splitlines() if x.strip()]
+    text = (p.stdout or "") + "\n" + (p.stderr or "")
+    for name, script in files.items():     # the copies' names mean nothing to the person
+        text = text.replace(os.path.join(folder, name), str(script)).replace(name, str(script))
+    said = [x.strip() for x in text.splitlines() if x.strip()]
     if p.returncode != 0:
         # a formatter that could not parse a script changes nothing and says why: never read as clean
         out.update(ok=False, clean=False, error="the formatter exited %s: %s" % (p.returncode, " | ".join(said[:5])))

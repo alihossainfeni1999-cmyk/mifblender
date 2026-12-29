@@ -13,6 +13,7 @@ than a day are removed when a new one is made.
 """
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -21,6 +22,9 @@ import time
 MAX_FRAMES = 16
 TEMP_PREFIX = "mif_video_frames_"
 _TIMEOUT = 120
+_SAMPLE_W, _SAMPLE_H = 96, 64
+_MAX_CANDIDATES = 512
+_MAX_DIFFERENCE = 0.10          # mean absolute change as a fraction of the full gray scale
 
 
 class Refusal(Exception):
@@ -121,19 +125,80 @@ def new_folder():
     return tempfile.mkdtemp(prefix=TEMP_PREFIX, dir=root)
 
 
-def frame(run, ffmpeg, path, t, out, max_px):
-    """One frame at t seconds as a PNG at out, its long edge at most max_px. run is mif_childproc.run."""
-    # fit inside max_px x max_px, never larger than the source
-    scale = "scale='min(iw,%d)':'min(ih,%d)':force_original_aspect_ratio=decrease" % (max_px, max_px)
-    cmd = [ffmpeg, "-v", "error", "-y", "-ss", "%.4f" % t, "-i", path, "-frames:v", "1", "-vf", scale, out]
-    done, job, refusal = run(cmd, "ffmpeg", os.path.basename(path), timeout=_TIMEOUT)
+def _decode(run, ffmpeg, path, start, filters, limit, output):
+    """Decoded presentation times in microseconds from the clip's start, and any raw pixels sent to stdout."""
+    # Keep the clip's clock across the input seek. A frame number divided by average fps is wrong on variable-rate clips.
+    cmd = [ffmpeg, "-hide_banner", "-nostats", "-v", "info", "-y", "-copyts", "-start_at_zero",
+           "-ss", "%.6f" % (start / 1000000), "-i", path, "-map", "0:v:0",
+           "-vf", "settb=AVTB,%s,showinfo" % filters, "-vsync", "0", "-frames:v", str(limit), "-threads:v", "1"] + output
+    done, job, refusal = run(cmd, "ffmpeg", os.path.basename(path), timeout=_TIMEOUT, text=False)
     if refusal:
         raise Refusal(refusal)
     if job and (job.get("timedOut") or job.get("killedForMemory")):
-        raise Refusal("ffmpeg did not finish a frame of %s (%s)" % (path, "timed out" if job.get("timedOut") else "memory"))
-    if done.returncode != 0 or not os.path.isfile(out):
-        raise Refusal("ffmpeg could not read a frame at %.3f s of %s: %s" % (t, path, (done.stderr or "").strip()[-300:]))
-    return out
+        reason = "timed out" if job.get("timedOut") else "reached the memory limit"
+        raise Refusal("ffmpeg %s reading %s. Try a shorter window or a smaller clip" % (reason, path))
+    stamps = [int(p) for p in re.findall(rb"\bn:\s*\d+\s+pts:\s*(-?\d+)\s+pts_time:", done.stderr)]
+    if done.returncode != 0 or not stamps:
+        detail = done.stderr.decode("utf-8", "replace").strip()[-300:] if done.returncode else "no timed frame"
+        raise Refusal("ffmpeg could not read frames from %.6f s of %s. Check the clip and time (%s)"
+                      % (start / 1000000, path, detail))
+    return stamps, done.stdout
+
+
+def _sharpest(stamps, pixels, target):
+    """Reject changes of picture first, then rank by mean squared Laplacian, breaking ties toward the chosen time."""
+    w, size = _SAMPLE_W, _SAMPLE_W * _SAMPLE_H
+    if len(stamps) > _MAX_CANDIDATES:
+        raise Refusal("the window holds more than %d frames. Use a shorter window" % _MAX_CANDIDATES)
+    if len(pixels) != size * len(stamps) or any(a >= b for a, b in zip(stamps, stamps[1:])):
+        raise Refusal("ffmpeg could not match each picture to a distinct time. Check the clip's timestamps")
+    if stamps[0] > target:
+        raise Refusal("no reference frame at or before %.6f s in the window. Use a wider window" % (target / 1000000))
+    # The picture on screen at the chosen time lasts until the next presentation timestamp.
+    anchor = max(i for i, stamp in enumerate(stamps) if stamp <= target)
+    reference = pixels[anchor * size:(anchor + 1) * size]
+    best = None
+    for i, stamp in enumerate(stamps):
+        gray = pixels[i * size:(i + 1) * size]
+        difference = sum(abs(a - b) for a, b in zip(gray, reference)) / (255 * size)
+        if difference > _MAX_DIFFERENCE:
+            continue
+        energy = sum((4 * gray[j] - gray[j - 1] - gray[j + 1] - gray[j - w] - gray[j + w]) ** 2
+                     for y in range(1, _SAMPLE_H - 1) for j in range(y * w + 1, (y + 1) * w - 1))
+        sharpness = energy / ((w - 2) * (_SAMPLE_H - 2))
+        rank = (sharpness, -abs(stamp - target))
+        if best is None or rank > best[0]:
+            best = (rank, stamp, sharpness, difference)
+    return best[1:]
+
+
+def frame(run, ffmpeg, path, t, out, max_px, window=None):
+    """One PNG and its time, optionally picked from a window either side of t. run is mif_childproc.run."""
+    target = round(t * 1000000)
+    start = target
+    row = {"t": t, "file": out}
+    if window is not None:
+        span = round(window * 1000000)
+        start = max(0, target - span)
+        filters = "trim=start_pts=%d:end_pts=%d,scale=%d:%d:flags=area,format=gray" % (
+            start, target + span + 1, _SAMPLE_W, _SAMPLE_H)
+        stamps, pixels = _decode(run, ffmpeg, path, start, filters, _MAX_CANDIDATES + 1, ["-f", "rawvideo", "pipe:1"])
+        target, sharpness, difference = _sharpest(stamps, pixels, target)
+        row.update(t=target / 1000000, requestedTime=t, sharpness=sharpness, difference=difference)
+
+    # Decode from the same seek point and select the ranked timestamp before scaling. Seeking to a rounded time
+    # instead can land one frame later, even at a constant frame rate.
+    scale = "scale='min(iw,%d)':'min(ih,%d)':force_original_aspect_ratio=decrease" % (max_px, max_px)
+    filters = "trim=start_pts=%d,trim=end_frame=1,%s" % (target, scale)
+    stamps, _ = _decode(run, ffmpeg, path, start, filters, 1, [out])
+    if len(stamps) != 1 or not os.path.isfile(out) or not os.path.getsize(out):
+        raise Refusal("ffmpeg did not write one timed PNG for %.6f s. Check the clip and temp folder" % t)
+    if window is not None and stamps[0] != target:
+        raise Refusal("ffmpeg could not reproduce the ranked frame at %.6f s. Check the clip's timestamps"
+                      % (target / 1000000))
+    # Skim and range keep their requested midpoint in t, even when it falls between two frames.
+    row["actualSeconds"] = stamps[0] / 1000000
+    return row
 
 
 def still_png(run, ffmpeg, path, out):

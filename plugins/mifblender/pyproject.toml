@@ -1,9 +1,11 @@
 [project]
 name = "mifblender-plugin"
-version = "1.5.7"
+version = "1.5.8"
 description = "Runs the MifBlender MCP server at an exact, hash-locked version for the Claude Code plugin."
 requires-python = ">=3.10"
-dependencies = ["mifblender-mcp==1.5.7"]
+dependencies = ["mifblender-mcp==1.5.8"]
 
 [tool.uv]
 package = false
+# The package takes mcp 1.x and 2.x. The plugin stays on 1.x: a lock with both is over the 256 KiB a directory reviews.
+constraint-dependencies = ["mcp<2"]

@@ -33,6 +33,7 @@ import bmesh
 import bpy
 from mathutils import Vector
 
+from .ops_common import own_layers
 from .ops_common import (MifOpError, get_object, mesh_counts, reject_unknown, shared_data_note, take, take_bool,
                          take_float, take_int)
 from .ops_common import remove_objects
@@ -341,7 +342,7 @@ def _solver_word(asked):
 def _run_intersect(obj, face_idx, mode, separate, solver, threshold):
     """Blender's mesh.intersect on a scratch object holding a copy of the mesh; the scratch mesh is returned (the
     caller frees it). The user's object, its mode and the view layer's selection are not touched."""
-    me = obj.data.copy()
+    me = own_layers(obj.data.copy())
     tmp = bpy.data.objects.new("__mif_intersect", me)
     bpy.context.scene.collection.objects.link(tmp)
     vl = bpy.context.view_layer

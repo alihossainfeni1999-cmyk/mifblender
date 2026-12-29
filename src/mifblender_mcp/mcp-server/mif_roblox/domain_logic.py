@@ -38,8 +38,9 @@ FUZZ_FOLDER = "MifRemoteFuzz"
 MARK = "MIFLOGIC"
 FUZZ_MARK = "MIFFUZZ"
 TEST_MARK = "MIFSELFTEST"
-EVENT_OPS = ("UpdateAsync", "SetAsync", "GetAsync", "RemoveAsync", "IncrementAsync", "*")
-EVENT_DOS = ("fail", "stall", "lock", "unlock")
+EVENT_OPS = ("UpdateAsync", "SetAsync", "GetAsync", "RemoveAsync", "IncrementAsync", "GetVersionAsync",
+             "GetVersionAtTimeAsync", "ListVersionsAsync", "GetRangeAsync", "GetSizeAsync", "ListItemsAsync", "*")
+EVENT_DOS = ("fail", "fail_after_write", "stall", "lock", "unlock")
 EVENT_KEYS = {"op", "store", "key", "nth", "count", "after", "before", "do", "seconds", "then", "field", "session",
               "message"}
 _NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,40}$")
@@ -244,6 +245,9 @@ def _check_events(events):
             return "fault_store[%d].do is one of %s" % (i, ", ".join(EVENT_DOS))
         if ev.get("op", "*") not in EVENT_OPS:
             return "fault_store[%d].op is one of %s" % (i, ", ".join(EVENT_OPS))
+        if ev["do"] == "fail_after_write" and ev.get("op", "*") not in (
+                "*", "SetAsync", "UpdateAsync", "RemoveAsync", "IncrementAsync"):
+            return "fault_store[%d].fail_after_write needs a write operation or *" % i
         for k in ("store", "key", "field", "session", "message"):
             if k in ev and not isinstance(ev[k], str):
                 return "fault_store[%d].%s is a string" % (i, k)
@@ -273,6 +277,108 @@ def _check_census(census):
     return {"module": parts, "fn": fn, "per": per}, None
 
 
+RESTART_BYTES = 16384
+
+
+def _restart_json(first, tag):
+    """Only the last matching server line counts. An earlier good value cannot rescue a broken final save."""
+    payload = None
+    for message in _messages({"logs": first.get("logs")}):
+        for line in message.split("\n"):
+            line = line.rstrip("\r")
+            if line == tag or line.startswith((tag + " ", tag + "\t")):
+                payload = line[len(tag):].lstrip(" \t")
+    if payload is None:
+        return None, "restart-tag-missing", "the server printed no %r line. Print the tag, a space and JSON" % tag
+
+    def reject_constant(value):
+        raise ValueError("%s is not JSON" % value)
+
+    try:
+        size = len(payload.encode("utf-8"))
+        if size > RESTART_BYTES:
+            return None, "restart-too-large", "restart JSON is %d bytes. Reduce it to %d bytes" % (size, RESTART_BYTES)
+        json.loads(payload, parse_constant=reject_constant)
+    except (ValueError, UnicodeError, RecursionError) as exc:
+        return None, "restart-bad-json", "bad restart JSON after %r (%s). Print one complete JSON value" % (tag, exc)
+    return payload, None, None
+
+
+def play_restart(probe_kwargs, restart):
+    """Run twice with a verified edit-place attribute for the second run only."""
+    from mif_roblox import domain_core
+    if not isinstance(restart, dict) or set(restart) != {"tag", "target", "attribute"}:
+        return _no("restart needs tag, target and attribute", refusedRule="restart-options")
+    tag, target, attr = restart["tag"], restart["target"], restart["attribute"]
+    if not isinstance(tag, str) or not re.fullmatch(r"\S{1,100}", tag):
+        return _no("restart.tag is 1-100 characters without spaces", refusedRule="restart-options")
+    if not isinstance(target, str) or not V.split_path(target):
+        return _no("restart.target is an edit-place object path", refusedRule="restart-options")
+    if not domain_core._name_ok(attr) or "\n" in attr:
+        return _no("restart.attribute needs 1-100 letters, digits or underscores, without an RBX prefix",
+                   refusedRule="restart-options")
+    if probe_kwargs.get("collect") is not None or probe_kwargs.get("kind") in ("members", "budget", "save_place"):
+        return _no("restart needs a single fresh probe per session. Use kind log without collect",
+                   refusedRule="restart-options")
+    T = _T()
+
+    def available():
+        read = T.rbx_attributes(target)
+        if not read.get("ok") or not isinstance(read.get("attributes"), dict):
+            return "cannot read attributes on %s. Check the edit path and connection (%s)" % (target, read.get("error"))
+        if attr in read["attributes"]:
+            return "%s already has %s. Choose an unused restart attribute" % (target, attr)
+        return None
+
+    why = available()
+    if why:
+        return _no(why, refusedRule="restart-attribute")
+    first = T.rbx_play_probe(**probe_kwargs)
+    out = {"ok": False, "sessions": [first], "restart": dict(restart)}
+    if not first.get("ok"):
+        return dict(out, error="restart session 1 failed: %s" % first.get("error"))
+    payload, rule, why = _restart_json(first, tag)
+    if why:
+        return dict(out, refusedRule=rule, error=why)
+    # The first session or an edit made during it may have taken the attribute.
+    why = available()
+    if why:
+        return dict(out, refusedRule="restart-attribute", error=why)
+    out["restart"]["bytes"] = len(payload.encode("utf-8"))
+    problems = []
+    try:
+        put = T.rbx_attributes(target, set={attr: payload})
+        if not put.get("ok") or not put.get("verified") or (put.get("attributes") or {}).get(attr) != payload:
+            problems.append("restart attribute %s did not read back on %s. Check write access (%s)" %
+                            (attr, target, put.get("error") or "value differed"))
+            out["refusedRule"] = "restart-attribute"
+        else:
+            second = T.rbx_play_probe(**probe_kwargs)
+            out["sessions"].append(second)
+            if not second.get("ok"):
+                problems.append("restart session 2 failed: %s" % second.get("error"))
+    except Exception as exc:  # a write can land even when its reply is lost
+        problems.append("restart interrupted: %s" % exc)
+    finally:
+        try:
+            clear = T.rbx_attributes(target, remove=[attr])
+            cleared = (clear.get("ok") and clear.get("verified") and isinstance(clear.get("attributes"), dict)
+                       and attr not in clear["attributes"])
+            reason = clear.get("error") or "removal did not read back"
+        except Exception as exc:
+            cleared, reason = False, str(exc)
+        out["restart"]["cleared"] = bool(cleared)
+        if not cleared:
+            problems.append("could not verify removal of %s on %s (%s). Check rbx_attributes before saving" %
+                            (attr, target, reason))
+            out["refusedRule"] = "restart-cleanup"
+    if problems:
+        out["error"] = "; ".join(problems)
+    else:
+        out["ok"] = True
+    return out
+
+
 def play_with_logic(probe_kwargs, fault_store=None, seed=None, census=None, self_test=None):
     """rbx_play_probe with the stand-in, the census and the self-tests staged under Workspace.MifScratch for one run."""
     T = _T()
@@ -290,18 +396,26 @@ def play_with_logic(probe_kwargs, fault_store=None, seed=None, census=None, self
         cen, err = _check_census(census)
         if err:
             return _no(err)
-    tests = []
-    if self_test is not None:
+    tests, spec_module, runner = [], None, LU.RUNNER
+    if isinstance(self_test, dict) and set(self_test) == {"module"}:
+        spec_module, err = T._target(self_test["module"], "self_test.module")
+        if err:
+            return err
+        try:
+            runner = LU.spec_runner(T.PLUGIN_FILE)
+        except (OSError, ValueError) as exc:
+            return _no("the shared spec runner could not be read; install the matching Studio plugin source: %s" % exc)
+    elif self_test is not None:
         tests = [self_test] if isinstance(self_test, str) else self_test
         if not isinstance(tests, list) or not tests or not all(isinstance(t, str) and _NAME.match(t) for t in tests):
-            return _no("self_test is a template name (or a list of them), as given to rbx_script_scaffold")
+            return _no("self_test is a scaffold template name, a list of names, or {module: a spec ModuleScript path}")
     run_mode = probe_kwargs.get("run_mode") is True
     if run_mode and cen and cen["per"] == "player":
         # Run mode starts no player: a census per player would wait for one that never joins and count nobody.
         return _no("run_mode starts no player, so a census per player has nobody to count: use census.per all, or a "
                    "multiplayer test (run_mode false, players 1-8)")
     seconds, settle = probe_kwargs.get("seconds", 2), probe_kwargs.get("settle", 0)
-    if tests and seconds < 20:
+    if (tests or spec_module) and seconds < 20:
         return _no("self-tests need seconds of 20 or more (the save template's take about 15)")
     err = _ensure_scratch()
     if err:
@@ -312,9 +426,11 @@ def play_with_logic(probe_kwargs, fault_store=None, seed=None, census=None, self
     if fault_store is not None:
         items.append(("ModuleScript", "%s.%s" % (SCRATCH, STAND_IN), None, LU.STAND_IN,
                       {"Schedule": json.dumps(fault_store), "Seed": json.dumps(seed or {})}))
-    items.append(("Script", "%s.%s" % (SCRATCH, RUNNER), {"RunContext": "Server"}, LU.RUNNER,
-                  {"Mark": MARK, "Census": json.dumps(cen) if cen else "", "SelfTests": json.dumps(tests),
-                   "Players": 0 if run_mode else (probe_kwargs.get("players") or 1), "Before": before, "After": after}))
+    settings = {"Mark": MARK, "Census": json.dumps(cen) if cen else "", "SelfTests": json.dumps(tests),
+                "Players": 0 if run_mode else (probe_kwargs.get("players") or 1), "Before": before, "After": after}
+    if spec_module:
+        settings["SpecModule"] = json.dumps(spec_module)
+    items.append(("Script", "%s.%s" % (SCRATCH, RUNNER), {"RunContext": "Server"}, runner, settings))
     made, err = _stage(items)
     r = None
     try:
@@ -364,6 +480,14 @@ def play_with_logic(probe_kwargs, fault_store=None, seed=None, census=None, self
             problems.append("%d UpdateAsync transform%s yielded (a DataStore, HTTP or task.wait call inside the callback): "
                             "live refuses each one with \"Callbacks cannot yield\", and the stand-in failed them the same "
                             "way. Do the yielding read before UpdateAsync" % (ny, "" if ny == 1 else "s"))
+    if spec_module:
+        # Only the server runner can answer for a spec. A client's Output cannot supply a missing report.
+        server = marked({"logs": r.get("logs")}, MARK)
+        report = _spec_result((server.get("spec") or [None])[-1])
+        name = V.path_text(spec_module)
+        out["selfTests"] = {name: {"spec": report}}
+        if not report.get("ok"):
+            problems.append("self-test %s: %s" % (name, report["error"]))
     if tests:
         res = {}
         printed = marked(r, TEST_MARK)
@@ -535,7 +659,7 @@ def _race_verdict(got, cfg):
 
 
 # ---------------------------------------------------------------- module_require: rbx_module_values, rbx_odds_check
-def _module_require(target, call=None, timeout=30):
+def _module_require(target, call=None, timeout=30, spec=False, name_filter=None):
     T = _T()
     parts, err = T._target(target)
     if err:
@@ -556,22 +680,63 @@ def _module_require(target, call=None, timeout=30):
                          refusedRule="read-mode" if mode == "read" else "full-mode", mode=mode,
                          unlock="Raise the mode to full in the MifBridge panel.")
     args = {"path": parts}
+    if spec:
+        # An older copy can have the same release number and silently ignore spec. Check the capability too.
+        have, older, bad = T._plugin_older((0, 17, 25), {"plugin": ping})
+        if bad:
+            return None, bad
+        if older is not False or ping.get("moduleSpec") is not True:
+            return None, _no("this Studio's plugin (%s) does not advertise module spec support; install the current "
+                             "plugin and restart Studio" % have, refusedRule="plugin-version", plugin=have,
+                             steps=[T.PLUGIN_RESTART_STEP])
+        args["spec"] = True
+        if name_filter is not None:
+            args["nameFilter"] = name_filter
     if call:
         args["call"] = call
-    r = T._rbx("module_require", timeout=timeout + 10, callTimeout=timeout, **args)
+    r = T._rbx("module_require", timeout=600 if spec else timeout + 10, callTimeout=timeout, **args)
+    if not isinstance(r, dict):
+        return parts, _no("the plugin returned no module report; check the Studio connection and run again", ran=True)
     if not r.get("ok") and "module_require" in str(r.get("error") or "") and "unknown" in str(r.get("error") or "").lower():
         r = dict(r, error="%s: the module_require op is in plugin 0.17.5 and later; install it and restart Studio" % r.get("error"))
     return parts, r
 
 
+def _spec_result(r, name_filter=None):
+    """A missing report, a short one or a failed case cannot pass on a summary alone."""
+    if isinstance(r, dict) and r.get("ok") is False and r.get("error"):
+        return r
+    cases = r.get("cases") if isinstance(r, dict) else None
+    if not isinstance(cases, list) or not cases:
+        return _no("the spec gave no cases; check the module, name_filter and time limit", ran=True)
+    for c in cases:
+        if (not isinstance(c, dict) or not isinstance(c.get("name"), str) or not c["name"].strip()
+                or name_filter is not None and name_filter not in c["name"]
+                or type(c.get("ok")) is not bool or type(c.get("timedOut")) is not bool
+                or type(c.get("seconds")) not in (int, float) or not math.isfinite(c["seconds"]) or c["seconds"] < 0
+                or not isinstance(c.get("error"), str) or type(c.get("line")) is not int or c["line"] < 0):
+            return _no("the spec gave an incomplete or unexpected case; check the plugin and run it again", ran=True)
+    passed = sum(c["ok"] and not c["timedOut"] and not c["error"] for c in cases)
+    if (r.get("ok") is not True or passed != len(cases) or r.get("total") != len(cases)
+            or r.get("passed") != passed or r.get("failed") != len(cases) - passed):
+        return dict(r, ok=False, error="the spec failed or its counts disagree with its cases; inspect the case results")
+    return r
+
+
 @_tool
-def rbx_module_values(target: Any, timeout: float = 10) -> dict:
-    "Roblox Studio: what a ModuleScript returns, as JSON, read in edit mode: the plugin requires a fresh clone (so require's cache is never stale) beside the original, outside the undo history, and removes it. Functions and instances are named, never called ({$function: key}, {$instance: path}); NaN and infinities are named too. Refused module-error with the message when the module errors, module-yields when it yields (it is not waited on). No server runs, but require runs the module's top level as code with the plugin's identity, so it runs only in full mode, or in scratch mode on MifBridge's own scratch place (read mode refuses it read-mode, scratch mode elsewhere full-mode). For a balance sim or store art that must read the game's real config instead of a copy. Read only."
-    if not isinstance(timeout, (int, float)) or not 1 <= timeout <= 60:
+def rbx_module_values(target: Any, timeout: float = 10, spec: bool = False, name_filter: str = None) -> dict:
+    "Roblox Studio reads ModuleScript values as JSON or runs spec test cases in edit mode without a play session or play lock, with a fresh clone, a timeout per case and the error message and line. Roblox Studio: what a ModuleScript returns, as JSON, read in edit mode: the plugin requires a fresh clone (so require's cache is never stale) beside the original, outside the undo history, and removes it. Functions and instances are named, never called ({$function: key}, {$instance: path}); NaN and infinities are named too. Refused module-error with the message when the module errors, module-yields when it yields (it is not waited on). No server runs, but require runs the module's top level as code with the plugin's identity, so it runs only in full mode, or in scratch mode on MifBridge's own scratch place (read mode refuses it read-mode, scratch mode elsewhere full-mode). For a balance sim or store art that must read the game's real config instead of a copy. Read only. These value-reading rules apply by default. With spec true, target is an existing ModuleScript returning function(case) that registers case(name, fn) tests. Each fn may yield and must return true to pass. timeout is 1-60 seconds for registration and separately for each case. name_filter selects a literal substring of the case name. An empty selection fails. A changed instance count or named service child refuses the run as spec-wrote-place and leaves the changes in place."
+    if type(timeout) not in (int, float) or not 1 <= timeout <= 60:
         return _no("timeout is 1-60 seconds")
-    parts, r = _module_require(target, timeout=timeout)
+    if not isinstance(spec, bool):
+        return _no("spec is true or false")
+    if name_filter is not None and (not spec or not isinstance(name_filter, str) or not name_filter.strip()):
+        return _no("name_filter is non-empty text used with spec true; omit it to run every case")
+    parts, r = _module_require(target, timeout=timeout, spec=spec, name_filter=name_filter)
     if parts is None:
         return r
+    if spec:
+        return dict(_spec_result(r, name_filter), path=V.join_path(parts))
     if not r.get("ok"):
         return r
     out = {k: v for k, v in r.items() if k not in ("value",)}
@@ -965,7 +1130,7 @@ def rbx_odds_check(target: Any, function: str, levels: list, n: int = 20000, alp
 
 # ---------------------------------------------------------------- rbx_script_scaffold's kinds
 TEMPLATE_KINDS = ("save", "action", "prompt_once", "economy", "scenery", "warps", "subscription", "analytics",
-                  "filtered_text")
+                  "filtered_text", "stand_in")
 PROMPT_KINDS = ("favorite", "notifications")
 
 
@@ -973,6 +1138,8 @@ def templates(kind, name, prompt="favorite"):
     """[(class, parent, name, props, source)] for one template kind."""
     SSS, RS, SPS = "ServerScriptService", "ReplicatedStorage", "StarterPlayer.StarterPlayerScripts"
     srv = {"RunContext": "Server"}
+    if kind == "stand_in":
+        return [("ModuleScript", SSS, name, None, LU.STAND_IN)]
     if kind == "save":
         return [("RemoteFunction", RS, name + "AdRemote", None, None),
                 ("ModuleScript", SSS, name + "Store", None, LU.render(LU.SAVE_MODULE, name)),
@@ -1069,6 +1236,8 @@ def scaffold(kind, name, prompt="favorite"):
         return clash
     r = T.rbx_batch(ops)
     written = {parent + "." + nm: T._sha(src) for _c, parent, nm, _p, src in objs if src is not None}
+    if kind == "stand_in":
+        return dict(r, kind=kind, objects=list(written), sha256=written)
     seconds = {"save": 30, "scenery": 30, "warps": 30}.get(kind, 25)
     return dict(r, kind=kind, objects=[p + "." + n for _c, p, n, _q, _s in objs], sha256=written,
                 selfTest=[parent + "." + nm for _c, parent, nm, _p, _s in objs if nm.endswith("SelfTest")][0],

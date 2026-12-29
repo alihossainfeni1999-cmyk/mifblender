@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "mifblender-mcp"
-version = "1.5.7"
+version = "1.5.8"
 description = "AI in a running Blender through MCP: typed tools that read their result back, and each change is one undo step. Free, source available."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -18,10 +18,11 @@ classifiers = [
     "Intended Audience :: End Users/Desktop",
     "Operating System :: Microsoft :: Windows",
     "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3",
     "Topic :: Multimedia :: Graphics :: 3D Modeling",
 ]
-dependencies = ["mcp>=1.25.0,<1.31"]
+dependencies = ["mcp>=1.25.0,<3"]
 
 [project.scripts]
 mifblender-mcp = "mifblender_mcp.__main__:main"
@@ -35,4 +36,4 @@ Website = "https://mifshowcase.store/mifblender"
 packages = ["src/mifblender_mcp"]
 
 [tool.hatch.build.targets.sdist]
-only-include = ["src", "README.md", "LICENSE.txt", "pyproject.toml"]
+only-include = ["src", "README.md", "PACKAGING.md", "LICENSE.txt", "pyproject.toml"]

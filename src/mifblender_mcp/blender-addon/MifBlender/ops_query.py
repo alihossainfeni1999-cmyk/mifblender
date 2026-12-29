@@ -45,7 +45,7 @@ import mathutils
 import mathutils.bvhtree
 
 from . import assembly
-from .ops_common import (MifOpError, bone_segment, edit_mode_stale, finite_float, finite_floats, finite_int, get_object, mesh_shape,
+from .ops_common import (MifOpError, bone_segment, edit_mode_stale, face_selection, finite_float, finite_floats, finite_int, get_object, mesh_shape,
                          reject_unknown, require_editable, rnd, shared_data_note, take, take_bool,
                          take_float, take_int, drawn_instances, instances_note)
 
@@ -1460,7 +1460,9 @@ def op_select_faces(params):
 _BISECT_KEYS = {"object", "name", "planeCo", "planeNo", "planeNormal", "axis",
                 "clearInner", "clearOuter", "fill", "threshold", "faces", "nearBone"}
 _SHADE_KEYS = {"object", "name", "smooth", "autoSmoothAngle", "indices", "weightedNormals",
-               "weightedNormalsMode", "keepSharp", "unit", "removeSmoothByAngle", "ignoreSharp"}
+               "weightedNormalsMode", "keepSharp", "unit", "removeSmoothByAngle", "ignoreSharp",
+               # many in one call (2026-12-25), set_object_visibility's selectors; previewId is the change cap's commit
+               "objects", "pattern", "collection", "previewId"}
 # Under this, a fractional autoSmoothAngle reads as radians (pi is 3.14...), and is refused unless a unit is named.
 _SHADE_RADIANS_BELOW = 3.2
 
@@ -1774,6 +1776,54 @@ def _weighted_after_smoothing(obj):
     return {"moved": moved, "note": note}
 
 
+def shading_selection(params):
+    """([mesh objects], selector, [names passed over]) for set_shading: set_object_visibility's own selector. An object
+    NAMED that is no mesh is refused; one a pattern or collection swept up is passed over and named. The change cap
+    counts what this returns."""
+    from .ops_scene import visibility_selection
+    objs, sel = visibility_selection(params)
+    meshes = [o for o in objs if o.type == "MESH"]
+    others = [o.name for o in objs if o.type != "MESH"]
+    if others and (sel == "objects" or not meshes):
+        raise MifOpError("%s no shading to set (not a mesh). NOTHING was changed." % (
+            ", ".join("'%s' (%s)" % (o.name, o.type) for o in objs if o.type != "MESH")[:600]
+            + (" has" if len(others) == 1 else " have")))
+    return meshes, sel, others
+
+
+def _set_shading_many(params):
+    """set_shading over objects, pattern or collection (2026-12-25; twelve parts of one assembly took twelve identical
+    calls after every rebuild): the same settings on each. Every object is checked before the first is written; `rows`
+    has one short row per object."""
+    objs, sel, passed = shading_selection(params)
+    if params.get("indices") is not None:
+        raise MifOpError("indices are face numbers of ONE mesh - pass object with them, not %s. NOTHING was changed." % sel)
+    for obj in objs:
+        require_editable(obj, "reshade")
+        if obj.mode != "OBJECT":
+            raise MifOpError("'%s' is in %s mode - leave edit mode first. NOTHING was changed." % (obj.name, obj.mode))
+    one = {k: v for k, v in params.items() if k not in ("objects", "pattern", "collection", "previewId")}
+    rows, done = [], []
+    for obj in objs:
+        try:
+            r = op_set_shading(dict(one, object=obj.name))
+        except MifOpError as exc:
+            if not done:
+                raise
+            raise MifOpError("'%s' was refused: %s %d object(s) before it WERE shaded: %s." % (
+                obj.name, exc, len(done), ", ".join(done[:20]) + (" ..." if len(done) > 20 else "")))
+        done.append(obj.name)
+        row = {k: r[k] for k in ("object", "faceCount", "facesChanged", "smoothFaces")}
+        for k in ("autoSmoothVia", "sharpEdges", "weightedNormals", "weightedNormalsOrderNote", "smoothByAngleLeft",
+                  "smoothByAngleRemoved", "meshSharedWith"):
+            if r.get(k):
+                row[k] = r[k]
+        rows.append(row)
+    return {"selector": sel, "count": len(rows), "objects": done, "rows": rows,
+            "facesChanged": sum(r["facesChanged"] for r in rows), "passedOver": passed or None,
+            "autoSmoothAngleDeg": r["autoSmoothAngleDeg"], "unitReadAs": r["unitReadAs"]}
+
+
 def op_set_shading(params):
     """Smooth or flat shading, the auto-smooth angle, and weighted normals.
 
@@ -1791,7 +1841,10 @@ def op_set_shading(params):
     builds most people are using. Both routes are implemented and the response says which was taken.
 
     params:
-      object / name (str)        required, must be a MESH
+      object / name (str)        one MESH object; or, for many in one call with the same settings, one of:
+      objects (list of names)    each must be a MESH
+      pattern (str)              a glob over object names ('*_trim'), `|` between alternatives; other types passed over
+      collection (str)           every mesh in it and its child collections
       smooth (bool)              smooth or flat, applied to every face or to `indices`
       indices (list[int])        only these faces. Omit for all of them.
       autoSmoothAngle (float)    DEGREES. Faces meeting at a sharper angle stay flat. Every other angle in the
@@ -1819,7 +1872,10 @@ def op_set_shading(params):
                                  whose auto smooth has no such switch (2026-12-11, spec L13964: armour plates wanted
                                  crisp creases with no Edge Split, which splits the vertices a game export carries)
     """
+    # previewId is the change cap's commit (cap.PREVIEWABLE): server.py swaps in the stored request before this runs
     reject_unknown(params, _SHADE_KEYS, "set_shading")
+    if any(params.get(k) is not None for k in ("objects", "pattern", "collection")):
+        return _set_shading_many(params)
     want = take(params, "object", "name", required=True, kind=str)
     obj = get_object(want)
     if obj.type != "MESH":
@@ -2294,24 +2350,28 @@ def _inside_parity(tree, point, tol, box):
 def world_tris(obj, depsgraph, use_eval, instances):
     """An object's surface as WORLD-space triangles: its own mesh (evaluated or base) and, with instances, the mesh of
     every instance it draws at that instance's world matrix - the geometry the evaluated mesh leaves out. Returns
-    {verts, tris, centres (each polygon's centre, world), instances (how many were added), sources}."""
-    verts, tris, centres = [], [], []
+    {verts, tris, polys (each triangle's polygon, -1 on an instance), polyCount, centres (each polygon's centre, world),
+    instances (how many were added)}."""
+    verts, tris, centres, polys = [], [], [], []
 
     def add(mesh, mw):
         base = len(verts)
         verts.extend(mw @ v.co for v in mesh.vertices)
         mesh.calc_loop_triangles()
         tris.extend((base + lt.vertices[0], base + lt.vertices[1], base + lt.vertices[2]) for lt in mesh.loop_triangles)
+        polys.extend(-1 if from_instance else lt.polygon_index for lt in mesh.loop_triangles)
         centres.extend(mw @ p.center for p in mesh.polygons)
 
+    poly_count, from_instance = 0, False
     if obj.type == "MESH":
         source = obj.evaluated_get(depsgraph) if use_eval else obj
         mesh = source.to_mesh()
         try:
             add(mesh, obj.matrix_world.copy())
+            poly_count = len(mesh.polygons)
         finally:
             source.to_mesh_clear()
-    n = 0
+    n, from_instance = 0, True
     if use_eval and instances and drawn_instances(obj, depsgraph):
         name = obj.name
         for inst in depsgraph.object_instances:
@@ -2322,7 +2382,7 @@ def world_tris(obj, depsgraph, use_eval, instances):
                 continue
             add(io.data, inst.matrix_world.copy())
             n += 1
-    return {"verts": verts, "tris": tris, "centres": centres, "instances": n}
+    return {"verts": verts, "tris": tris, "polys": polys, "polyCount": poly_count, "centres": centres, "instances": n}
 
 
 def _where_spec(raw):
@@ -2767,8 +2827,114 @@ def op_objects_overlap(params):
 # --------------------------------------------------------------------------------------------- mesh_crossing_report
 
 _CROSS_KEYS = {"a", "b", "objects", "evaluated", "instances", "weld", "maxPairs", "maxLoops", "maxPointsPerLoop",
-               "maxSamples"}
+               "maxSamples", "faces", "exposed"}
 _CROSS_MAX_PAIRS = 200000
+_EXPOSED_KEYS = {"tolerance", "rays", "maxVertices", "limit"}
+_EXPOSED_START = 5e-5           # metres from the vertex to a ray's start: under 0.1 mm, so a thin skin is not stepped over
+_EXPOSED_VERTICES = 50000
+
+
+def _take_faces(geo, keep):
+    """A copy of a world_tris answer with only the triangles whose polygon passes `keep`, its vertices renumbered."""
+    used, tris, polys = {}, [], []
+    for t, p in zip(geo["tris"], geo["polys"]):
+        if keep(p):
+            tris.append(tuple(used.setdefault(i, len(used)) for i in t))
+            polys.append(p)
+    order = list(used)
+    return dict(geo, verts=[geo["verts"][i] for i in order], tris=tris, polys=polys, ids=order,
+                centres=[c for i, c in enumerate(geo["centres"]) if keep(i)])
+
+
+def _exposed_spec(raw):
+    if raw is None or raw is False:
+        return None
+    if raw is True:
+        raw = {}
+    if not isinstance(raw, dict) or set(raw) - _EXPOSED_KEYS:
+        raise MifOpError("exposed is true or {%s}, got %r. Nothing was measured." % (", ".join(sorted(_EXPOSED_KEYS)), raw))
+    spec = {"tolerance": take_float(raw, "tolerance", default=1e-4), "rays": take_int(raw, "rays", default=64),
+            "maxVertices": take_int(raw, "maxVertices", default=_EXPOSED_VERTICES), "limit": take_int(raw, "limit", default=50)}
+    if not spec["tolerance"] >= 0.0 or not 8 <= spec["rays"] <= 1024 or spec["maxVertices"] < 1 or spec["limit"] < 1:
+        raise MifOpError("exposed takes tolerance 0 or more (metres), rays 8-1024, maxVertices and limit at least 1. Nothing "
+                         "was measured.")
+    return spec
+
+
+def _exposed_vertices(ga, gb, tree_b, others, spec):
+    """The vertices of A outside B's surface with a clear line out past B and `others` ({name: BVHTree}), by A's loose
+    part. Outside is asked by ray parity where B is closed and by its nearest face's normal where it is open, so a part
+    inside a cab with open windows is not called exposed because a ray leaves through one."""
+    from .ops_mesh4 import _sphere_dirs                      # noqa: PLC0415
+    verts, tris = ga["verts"], ga["tris"]
+    if len(verts) > spec["maxVertices"]:
+        raise MifOpError("a has %d vertices, over exposed.maxVertices %d - raise it, or pass faces. Nothing was measured."
+                         % (len(verts), spec["maxVertices"]))
+    count = {}
+    for t in gb["tris"]:
+        for i, j in ((t[0], t[1]), (t[1], t[2]), (t[2], t[0])):
+            k = (i, j) if i < j else (j, i)
+            count[k] = count.get(k, 0) + 1
+    closed = all(n == 2 for n in count.values())
+    box = _points_box(gb["verts"])
+    dirs = _sphere_dirs(spec["rays"])
+    parent = list(range(len(verts)))
+
+    def root(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+    for t in tris:
+        for o in t[1:]:
+            parent[root(o)] = root(t[0])
+    faces_at = {}
+    for ti, t in enumerate(tris):
+        for i in t:
+            faces_at.setdefault(root(i), set()).add(ga["polys"][ti])
+    parts, wrong_side, covered = {}, 0, {}
+    for i, p in enumerate(verts):
+        near, normal, _i, dist = tree_b.find_nearest(p)
+        if near is None:
+            continue
+        away = p - near
+        out = (not _inside_parity(tree_b, p, 0.0, box)) if closed else away.dot(normal) > 0.0
+        if dist <= spec["tolerance"]:
+            continue
+        first = [away.normalized()] if out else []
+        blocked_by, free = None, False
+        for d in first + dirs:
+            origin = p + d * _EXPOSED_START
+            if tree_b.ray_cast(origin, d)[0] is not None:
+                continue
+            hit = next((n for n, tr in others.items() if tr.ray_cast(origin, d)[0] is not None), None)
+            if hit is None:
+                free = True
+                break
+            blocked_by = hit
+        if not free:
+            if out and blocked_by is not None:
+                covered[blocked_by] = covered.get(blocked_by, 0) + 1
+            continue
+        if not out:
+            wrong_side += 1
+            continue
+        row = parts.setdefault(root(i), {"vertices": [], "beyond": 0.0, "at": None})
+        row["vertices"].append(ga["ids"][i] if "ids" in ga else i)
+        if dist > row["beyond"]:
+            row["beyond"], row["at"] = dist, p
+    rows = [{"island": k, "firstFace": min(faces_at.get(r, {0})), "vertexCount": len(v["vertices"]),
+             "vertices": v["vertices"][:spec["limit"]],
+             "beyond": round(v["beyond"], 6), "beyondMm": round(v["beyond"] * 1000.0, 3), "at": rnd(list(v["at"]))}
+            for k, (r, v) in enumerate(sorted(parts.items(), key=lambda kv: -kv[1]["beyond"]))]
+    return {"exposed": bool(rows), "vertices": sum(r["vertexCount"] for r in rows), "islands": rows[:spec["limit"]],
+            "islandCount": len(rows), "shellClosed": closed, "tolerance": spec["tolerance"], "rays": spec["rays"],
+            "clearLineButInside": wrong_side, "outsideButCoveredBy": covered,
+            "note": "vertices of a outside b's surface with a clear line out past b and every other visible mesh, by a's "
+                    "loose part, farthest first; beyond is the distance to b's surface. clearLineButInside counts the ones "
+                    "on the inner side of an open b that see out through a gap: not listed. Turn b's normals outward first "
+                    "when it is open"}
+
 
 
 def _plane_cut(tri, d, eps):
@@ -2916,6 +3082,14 @@ def op_mesh_crossing_report(params):
       maxLoops (int)         loops reported in full, default 32 (counts cover all)
       maxPointsPerLoop (int) points listed per loop, default 64 (evenly picked; 0 lists none)
       maxSamples (int)       depth samples per mesh, default 2000
+      faces                  only these faces of a: indices, {ranges: [[start, end]]}, {faceRanges: a join_objects
+                             reply's, part: "Pedal"}, {materials: [...]} or a select_faces reply. With faces b may be a
+                             itself: the part is checked against the rest of its own mesh, faces that share a corner with
+                             it aside (found 2026-12-08: a duplicate, a separate and a delete for every such check)
+      exposed (bool | {tolerance, rays, maxVertices, limit})   add `exposed`: which vertices of a show outside b - outside
+                             its surface by more than tolerance (0.0001 m) with a clear line out past b and every other
+                             visible mesh - by a's loose part with how far out. A crossing loop does not say which side
+                             shows (found 2026-12-08: fittings 2 mm through a roof, found only by renders)
     """
     reject_unknown(params, _CROSS_KEYS, "mesh_crossing_report")
     pair = params.get("objects")
@@ -2926,8 +3100,10 @@ def op_mesh_crossing_report(params):
     else:
         a_name = take(params, "a", required=True, kind=str)
         b_name = take(params, "b", required=True, kind=str)
-    if a_name == b_name:
-        raise MifOpError("'%s' was given for both objects; a mesh crossing itself is not this report." % a_name)
+    if a_name == b_name and params.get("faces") is None:
+        raise MifOpError("'%s' was given for both objects; pass faces to check a part of it against the rest, or "
+                         "mesh_quality selfIntersections for a mesh crossing itself." % a_name)
+    exposed = _exposed_spec(params.get("exposed"))
     use_eval = take_bool(params, "evaluated", default=True)
     inst_flag = take_bool(params, "instances", default=True)   # read first: a bad value is refused in every state
     with_inst = use_eval and inst_flag
@@ -2957,6 +3133,22 @@ def op_mesh_crossing_report(params):
                              % (obj.name, " after its modifiers" if use_eval else ""))
         geo[obj.name] = g
     ga, gb = geo[obj_a.name], geo[obj_b.name]
+    picked = None
+    if params.get("faces") is not None:
+        picked = set(face_selection(params["faces"], obj_a, "faces", "Nothing was measured.")) \
+            if obj_a.type == "MESH" else None
+        if picked is None:
+            raise MifOpError("faces picks faces of a mesh, and '%s' is a %s. Nothing was measured." % (a_name, obj_a.type))
+        if ga["polyCount"] != len(obj_a.data.polygons):
+            raise MifOpError("'%s' has %d faces and %d after its modifiers, so faces does not name the same ones - pass "
+                             "evaluated false. Nothing was measured."
+                             % (a_name, len(obj_a.data.polygons), ga["polyCount"]))
+        if obj_a is obj_b:
+            if len(picked) == len(obj_a.data.polygons):
+                raise MifOpError("faces names every face of '%s', so there is no rest to check it against. Nothing was "
+                                 "measured." % a_name)
+            gb = _take_faces(ga, lambda p: p not in picked)
+        ga = _take_faces(ga, lambda p: p in picked)
     tree_a = mathutils.bvhtree.BVHTree.FromPolygons(ga["verts"], ga["tris"], all_triangles=True)
     tree_b = mathutils.bvhtree.BVHTree.FromPolygons(gb["verts"], gb["tris"], all_triangles=True)
     box_a, box_b = _points_box(ga["verts"]), _points_box(gb["verts"])
@@ -2967,9 +3159,13 @@ def op_mesh_crossing_report(params):
     if len(pairs) > max_pairs:
         raise MifOpError("%d triangle pairs cross-test, over maxPairs %d - raise it (each pair is one exact test) or "
                          "decimate a scratch copy. Nothing was measured." % (len(pairs), max_pairs))
-    segs, coplanar = [], 0
+    segs, coplanar, corner_shared = [], 0, 0
     va, ta, vb, tb = ga["verts"], ga["tris"], gb["verts"], gb["tris"]
+    own = ({ga["ids"][i] for i in range(len(va))} & set(gb["ids"])) if obj_a is obj_b else None
     for i, j in pairs:
+        if own and {ga["ids"][k] for k in ta[i]} & {gb["ids"][k] for k in tb[j]}:
+            corner_shared += 1                               # neighbours across the selection's border, not a crossing
+            continue
         r = _tri_tri_segment((va[ta[i][0]], va[ta[i][1]], va[ta[i][2]]), (vb[tb[j][0]], vb[tb[j][1]], vb[tb[j][2]]))
         if r is None:
             continue
@@ -3040,7 +3236,22 @@ def op_mesh_crossing_report(params):
                                 "the crossing is shallower than the sample spacing, or a mesh is open; 0 is a lower "
                                 "bound")
         rows.append(row)
+    shown_out = {}
+    if exposed is not None:
+        others = {}
+        for o in bpy.context.view_layer.objects:
+            if o.type == "MESH" and o not in (obj_a, obj_b) and o.visible_get() and not o.hide_render:
+                g = world_tris(o, depsgraph, use_eval, False)
+                if g["tris"]:
+                    others[o.name] = mathutils.bvhtree.BVHTree.FromPolygons(g["verts"], g["tris"], all_triangles=True)
+        shown_out["exposed"] = _exposed_vertices(ga, gb, tree_b, others, exposed)
+    if picked is not None:
+        shown_out["facesOfA"] = len(picked)
+        if obj_a is obj_b:
+            shown_out["sameObject"] = True
+            shown_out["pairsSharingACorner"] = corner_shared
     return {
+        **shown_out,
         "a": obj_a.name, "b": obj_b.name, "space": "WORLD", "geometry": "evaluated" if use_eval else "base",
         "crossing": bool(loops), "loopCount": len(loops), "closedLoops": sum(1 for lp in loops if lp["closed"]),
         "totalLength": round(sum(lp["length"] for lp in loops), 6), "loops": rows, "loopsReported": len(rows),

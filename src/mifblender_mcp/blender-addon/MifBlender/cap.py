@@ -16,6 +16,8 @@ OVER THE CAP:
   - batch answers a PREVIEW: ok:false, capped:true, the targets, a previewId. batch called with {previewId} alone
     commits exactly the stored request, once, within 10 minutes - refused, writing nothing, when a target named then
     no longer exists (or a name it would create is taken now).
+  - a batch whose targets are over the cap only by things it MAKES runs, in parts (2026-12-25, new_things_in_parts): what
+    exists is still counted against the cap, and a cap set on the file itself still stops it.
   - an op with a bulk preview plan (ops_preview.specs(): transform_objects, purge_orphans, clear_scene, fit_mesh and every
     other op with a PREVIEW entry) answers its own preview - every change with its value before - and commits through that
     handshake: planned again, refused on any difference, read back, rolled back on a mismatch.
@@ -126,10 +128,10 @@ def _count_clear_scene(params):
 
 
 def _count_delete_object(params):
-    names = params.get("objects")
-    if names is None:
-        names = params.get("object", params.get("name"))
-    return ["object:" + n for n in _names(names)]
+    # the op's own list (ops_scene.delete_selection): names and collections, a missing name left out - _delete_precheck
+    # refuses it by name before a preview is made
+    from .ops_scene import delete_selection
+    return ["object:" + o.name for o in delete_selection(params)[0]]
 
 
 def _count_purge_orphans(params):
@@ -146,9 +148,34 @@ def _count_delete_collection(params):
     coll = bpy.data.collections.get(name) if isinstance(name, str) else None
     keys = ["collection:%s" % name]
     if coll is not None and params.get("deleteObjects") is True:
-        keys += ["object:" + o.name for o in coll.all_objects]
-        keys += ["collection:" + c.name for c in coll.children_recursive]
+        # ITS OWN OBJECTS AND ITS DIRECT CHILD COLLECTIONS, which are what the op writes (2026-12-25): it counted every
+        # object below it, but op_delete_collection deletes only coll.objects and relinks each child collection whole,
+        # so a preview would have listed objects that stay.
+        keys += ["object:" + o.name for o in coll.objects]
+        keys += ["collection:" + c.name for c in coll.children]
     return keys
+
+
+def _delete_precheck(op, params):
+    """A capped delete whose commit would be refused is refused now, before a previewId: a name that is not in the file
+    (delete_object), a target inside the collection (delete_collection). Raises as the op itself would."""
+    if op == "delete_object":
+        from . import ops_scene
+        ops_scene.refuse_missing(params, *ops_scene.delete_selection(params))
+    elif op == "delete_collection":
+        from .ops_collection import delete_collection_target
+        delete_collection_target(params)
+
+
+def by_type(keys):
+    """{type: count} of "<kind>:<name>" keys, an object under its Blender type - what a summary shows for a list."""
+    out = {}
+    for k in keys:
+        kind, _sep, name = k.partition(":")
+        obj = bpy.data.objects.get(name) if kind == "object" else None
+        label = obj.type if obj is not None else kind
+        out[label] = out.get(label, 0) + 1
+    return dict(sorted(out.items(), key=lambda kv: (-kv[1], kv[0])))
 
 
 def _count_set_object_visibility(params):
@@ -156,6 +183,20 @@ def _count_set_object_visibility(params):
     from .ops_scene import visibility_selection
     objs, _sel = visibility_selection(params)
     return ["object:" + o.name for o in objs]
+
+
+def _count_set_material_slots(params):
+    # objects, pattern or collection: each object it writes is a target (ops_mesh.slot_objects), as is a single object
+    from .ops_mesh import slot_objects
+    return ["object:" + o.name for o in slot_objects(params)[0]]
+
+
+def _count_set_shading(params):
+    # one object is one target; objects, pattern or collection reach what the op's own selector reaches (2026-12-25)
+    if all(params.get(k) is None for k in ("objects", "pattern", "collection")):
+        return ["object:" + n for n in _names(params.get("object", params.get("name")))]
+    from .ops_query import shading_selection
+    return ["object:" + o.name for o in shading_selection(params)[0]]
 
 
 def _count_delete_scene(params):
@@ -314,7 +355,9 @@ COUNTERS = {
     "fit_mesh": _count_fit_mesh,
     "separate_mesh": _count_separate_mesh,
     "set_object_visibility": _count_set_object_visibility,
+    "set_material_slots": _count_set_material_slots,
     "delete_scene": _count_delete_scene,
+    "set_shading": _count_set_shading,
 }
 # batch's preview is the cap's own (a fingerprint of its targets); every op with a plan in ops_preview.py previews through
 # the bulk preview handshake instead (gate below).
@@ -325,7 +368,25 @@ COUNTERS = {
 # set_object_visibility PREVIEWS TOO (FOUND 2026-12-10): a collection-wide visibility change of 30 objects sent directly
 # was refused "has no preview", while the same op inside a batch stopped at the cap with a previewId that committed.
 # delete_scene too (1.5.6, audit A-12): one scene's removal cannot be split, so a refusal would leave no way on.
-PREVIEWABLE = ("batch", "join_objects", "separate_mesh", "delete_object", "set_object_visibility", "delete_scene")
+# delete_collection too (2026-12-25): with deleteObjects over the cap it was the one capped delete refused "has no preview",
+# and one collection's removal cannot be split.
+PREVIEWABLE = ("batch", "join_objects", "separate_mesh", "delete_object", "set_object_visibility", "delete_scene",
+               "delete_collection", "set_shading")
+
+
+def _placement_list(params):
+    """duplicate_object's placements, read from placementsFile when that is what was given; [] when neither reads."""
+    import json   # noqa: PLC0415
+    rows = params.get("placements")
+    if rows is None and isinstance(params.get("placementsFile"), str):
+        try:
+            with open(bpy.path.abspath(params["placementsFile"]), encoding="utf-8") as fh:
+                rows = json.load(fh)
+        except (OSError, ValueError):
+            return []
+    if isinstance(rows, dict):
+        rows = rows.get("placements")
+    return rows if isinstance(rows, list) else []
 
 
 def _count_duplicate_object(params, index):
@@ -338,6 +399,10 @@ def _count_duplicate_object(params, index):
     wanted = [wanted] if isinstance(wanted, str) else wanted
     suffix = params.get("suffix")
     keys = []
+    for i, row in enumerate(_placement_list(params)):
+        name = row.get("name") if isinstance(row, dict) else None
+        keys.append("object:" + name if isinstance(name, str) and name else
+                    "new:ops[%d].duplicate_object.placement%d" % (index, i))
     for i, src in enumerate(srcs):
         if isinstance(wanted, list) and i < len(wanted) and isinstance(wanted[i], str) and wanted[i]:
             keys.append("object:" + wanted[i])
@@ -400,6 +465,14 @@ def targets_of(op, params, index=None):
     return []
 
 
+def _batch_ops(params):
+    """The ops a batch runs: with `variants`, each variant's own (variants.py)."""
+    if "variants" not in params:
+        return params.get("ops") or []
+    from . import variants
+    return variants.flat_ops(params)
+
+
 def batch_targets(ops):
     keys, per_op = [], []
     for i, entry in enumerate(ops):
@@ -417,6 +490,37 @@ def batch_targets(ops):
         if k not in seen:
             seen.append(k)
     return seen, per_op
+
+
+_HOLDERS = {"object": "objects", "objects": "objects", "material": "materials", "materials": "materials",
+            "collection": "collections", "collections": "collections", "scene": "scenes"}
+
+
+def _is_new(key):
+    """True for a target the batch itself makes: an unnamed new thing, or a name nothing in the file has yet."""
+    kind, _sep, name = key.partition(":")
+    if kind == "new":
+        return True
+    holder = getattr(bpy.data, _HOLDERS.get(kind, ""), None)
+    return holder is not None and holder.get(name) is None
+
+
+def new_things_in_parts(ops, keys, per_op, cap):
+    """A BATCH THAT ONLY BUILDS RUNS IN PARTS (2026-12-25): a build of 60 new parts was refused, split by hand and sent again,
+    in every run that made one - and nothing of the file was at stake. When what already exists and would be changed is
+    within the cap, the rest being things the batch makes itself, it runs, cut into parts of at most `cap` targets: the list
+    of parts for the reply, or None when the cap must hold. A cap a person set on the file itself always holds."""
+    if cap["source"] == "file" or sum(1 for k in keys if not _is_new(k)) > cap["cap"]:
+        return None
+    parts, start, seen = [], 0, set()
+    for row in per_op:
+        mine = set(targets_of(row["op"], ops[row["index"]].get("params") or {}, index=row["index"]))
+        if seen and len(seen | mine) > cap["cap"]:
+            parts.append({"ops": [start, row["index"] - 1], "targets": len(seen)})
+            start, seen = row["index"], set()
+        seen |= mine
+    parts.append({"ops": [start, len(ops) - 1], "targets": len(seen)})
+    return parts
 
 
 # ------------------------------------------------------------------------------------------------------- previews
@@ -517,18 +621,24 @@ _RAISE = (" Or have the user raise the file's cap with project_mode changeCap (M
 
 
 def gate(op, params):
-    """Before an op runs: None to run it, or MifCapped raised - a preview or a refusal. Never writes."""
+    """Before an op runs: None to run it (a batch that only builds: the parts it runs in), or MifCapped raised - a preview
+    or a refusal. Never writes."""
     if op not in COUNTERS and op != "batch" and _extension_targets(op, params) is None:
         return None
     cap = change_cap()
     if not cap["on"]:
         return None
     if op == "batch":
-        keys, per_op = batch_targets(params.get("ops") or [])
+        ops = _batch_ops(params)                       # with variants, every variant's own ops: per_op's indexes count these
+        keys, per_op = batch_targets(ops)
     else:
         keys, per_op = list(dict.fromkeys(targets_of(op, params))), None
     if len(keys) <= cap["cap"]:
         return None
+    if op == "batch":
+        parts = new_things_in_parts(ops, keys, per_op, cap)
+        if parts:
+            return parts
     capinfo = {"cap": cap["cap"], "source": cap["source"], "targets": len(keys)}
     if cap.get("error"):
         capinfo["error"] = cap["error"]
@@ -543,6 +653,8 @@ def gate(op, params):
         # previewId commits through the same handshake as a dryRun:true preview does.
         planned = preview.preview_payload(op, params, plan_spec)
         planned.update(payload)
+        if params.get("summary") is True:                # counts were asked for: the plan has them by type
+            planned.pop("targets", None)
         pid = planned.get("previewId")
         if pid is None:
             return None                                # nothing to change after all: the op runs, and writes nothing
@@ -552,6 +664,13 @@ def gate(op, params):
             "items per call.%s" % (len(keys), _whose(cap), cap["cap"], pid, op, cap["cap"], _RAISE), planned)
     if op == "join_objects":
         _join_precheck(params)
+    if op in ("delete_object", "delete_collection"):
+        _delete_precheck(op, params)
+        # summary:true ASKED FOR COUNTS (2026-12-25): the preview of a 350-object delete listed 200 names, and its commit
+        # and the purge after it named them again - the counts by type are the decision
+        payload["targetsByType"] = by_type(keys)
+        if params.get("summary") is True:
+            del payload["targets"]
     if op in PREVIEWABLE:
         pid = store_target_preview(op, params, keys)
         payload.update(previewId=pid, expiresInSeconds=int(PREVIEW_TTL), dryRun=True)
@@ -570,12 +689,19 @@ def gate(op, params):
         elif op == "delete_scene":
             why = (" Removing a scene unlinks its objects; each one in no other scene is left with no user and goes at "
                    "the next save and reload, so each counts. One removal cannot be split.")
-        steps = ("" if op in ("separate_mesh", "delete_scene") else
+        elif op == "delete_collection":
+            kids = [k[len("collection:"):] for k in keys[1:] if k.startswith("collection:")]
+            payload["childCollectionsRelinked"] = len(kids)
+            why = (" It deletes the %d object(s) linked directly in '%s'; a child collection is kept, with its objects, and "
+                   "linked under %s." % (len(keys) - 1 - len(kids), params.get("collection", params.get("name")),
+                                         "'%s'" % params["reparentTo"] if params.get("reparentTo") else "the scene root"))
+        steps = ("" if op in ("separate_mesh", "delete_scene", "delete_collection") else
                  " To do it in smaller steps, send at most %d items per call." % cap["cap"])
         raise MifCapped(
-            "this would change %d items, over %s of %d, so nothing was written - review the list (targets), then "
+            "this would change %d items, over %s of %d, so nothing was written - review the %s, then "
             "commit with {\"previewId\": \"%s\"} on %s, and nothing else.%s%s%s"
-            % (len(keys), _whose(cap), cap["cap"], pid, op, why, steps, _RAISE), payload)
+            % (len(keys), _whose(cap), cap["cap"], "list (targets)" if "targets" in payload else "counts (targetsByType)",
+               pid, op, why, steps, _RAISE), payload)
     if op == "import_mesh":
         raise MifCapped(_import_mesh_refusal(keys, cap, payload, params), payload)
     raise MifCapped(
@@ -663,7 +789,7 @@ def take_commit(op, params):
     # THE TARGETS ARE COUNTED AGAIN, NOT ONLY CHECKED (1.5.6): a request that selects by pattern or collection
     # (set_object_visibility, join_objects) would reach an object made since the preview that the person never saw
     # listed; the fingerprint checked only the listed ones. A target added or dropped since is drift too.
-    keys_now = (batch_targets(rec["params"].get("ops") or [])[0] if op == "batch"
+    keys_now = (batch_targets(_batch_ops(rec["params"]))[0] if op == "batch"
                 else list(dict.fromkeys(targets_of(op, rec["params"]))))
     added = [k for k in keys_now if k not in rec["keys"]]
     dropped = [k for k in rec["keys"] if k not in keys_now]

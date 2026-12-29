@@ -88,6 +88,8 @@ Two more facts about patterns, both learned by getting them wrong. Cracks made b
 
 **A pattern on Generated coordinates slides when the shape changes.** Generated coordinates are measured in the object's texture space, a box that by default follows the data's bounds. Edit the mesh, or let a modifier grow it, and the box moves with it, so the pattern slides and stretches. From MifBlender 1.5.1, `bl_set_texture_space` freezes the box where the automatic one is now, sets it by hand, or copies another object's. Its reply gives the range of Generated coordinates over the vertices and counts the vertices outside 0 to 1, where a texture repeats or clamps. Two facts from the test: a flat plane's automatic box is 1 deep on its flat axis, and a box half the cube's size put all 8 corners outside 0 to 1. The box belongs to the data, so every object sharing the mesh gets it, and the reply names them.
 
+**Wood that holds up close.** `bl_wood_material` (1.5.8) draws growth rings, pores and end grain along the longest side of every board, with a different piece of a log in each. It needs no UVs. A board is a loose part or a whole object, so one welded mesh is one board.
+
 ## UVs
 
 A UV layout says which part of an image lands on which face. Four rules.
@@ -109,6 +111,8 @@ The visibility test can shrink faces a viewer sees. A face whose every ray hits 
 Two smaller traps. A layout unwrapped for a square image has stretched texels on a 2-to-1 image, until one axis is scaled to match. And packing thousands of small islands with Blender's default margin method spends the image on gaps: 5,000 small rectangles filled 0.24% of the image at one margin and 24.5% at a margin twenty times smaller.
 
 A texture node can also name a UV layer. If it names one the mesh doesn't have, it isn't refused and it doesn't fall back to the active layer. It renders a fixed fallback. The tool's own check only covers meshes already using the material, so assign the material before you wire a named layer.
+
+**Fewer islands from a smart unwrap.** From 1.5.8 `bl_uv_unwrap` with SMART takes `join_islands`: each island is unfolded back onto its neighbor where nothing overlaps, and then all are packed. In a test on 22 meshes the median went from 1,597 islands to 433, with 42 percent less seam and no more stretch.
 
 ### After the unwrap: moving, pinning and auditing a layout
 
@@ -192,6 +196,8 @@ The baked material is built by the status poll that sees the job finish. If no p
 - `bl_compose_maps` layers cavity, edge, height, noise or image masks onto a baked set, each with a blend into the base color and a roughness and metallic it pulls toward, writes the result in `composed/`, and measures the base color's detail at three scales. It writes PNG whatever extension the input had, so a delivery capped by file size needs a re-save afterward. `out_folder` is held to the write folders like every other output path, and a bare map or layer-image name is read inside `folder`. From 1.5.6 a layer can be `islandEdge`: 1 within `widthPx` of each texel's UV-island border, then a glow that falls off over `falloffPx`, for an outline or a worn rim that follows the layout. It needs `object`, reads back `coreShare` and `halfShare`, and `saveMask` writes the mask. `bl_add_procedural_texture` takes a `layer {blend, factor}` over the last pattern.
 
 **Poll a long bake without losing your undo history.** On MifBlender 1.5.0 and earlier, every status poll of `bl_bake_texture_set` pushed an undo step. Blender keeps 32 steps by default, so a long bake polled every few seconds filled them with empty steps and pushed your real edits off the end. From 1.5.1 a poll pushes no step. The one poll that sees the job finish and builds the baked material keeps its step, so an undo still takes that material back. On 1.5.0, poll less often, or save before a long bake.
+
+**A black bake is caught.** On a computer whose graphics driver can't build Cycles' OptiX kernels, a bake used to answer ok over an image that was all black. From 1.5.8 the first bake on each graphics backend is checked. An all-black one is baked again on the processor, and if that finds color its map is kept, with `fellBack`, `failedBackend` and a warning in the reply.
 
 ### Working on a bake's images
 

@@ -261,6 +261,201 @@ def _gap(a, b, limit):
     return best
 
 
+_EDGE_PAIRS = 250000        # edge pairs of two shells measured exactly; above it the gap is from corners and faces only
+MAX_SHELLS = 4000
+_TOUCH = 1e-6               # share of the smaller part's size under which two surfaces touch rather than nearly touch
+
+
+def _edges(shell):
+    return sorted({(min(i, j), max(i, j)) for t in shell.tris for i, j in ((t[0], t[1]), (t[1], t[2]), (t[2], t[0]))})
+
+
+def closest(a, b, limit):
+    """(distance, point on a, point on b) of the nearest two surface points under `limit`, else None. Corner to face both
+    ways, and edge to edge: two crossed bars are nearest along their edges, where no corner is."""
+    import numpy as np                                       # noqa: PLC0415
+    best = None
+    for x, y, turned in ((a, b, False), (b, a, True)):
+        for p in x.verts:
+            q, _n, _i, d = y.tree.find_nearest(p, limit)
+            if q is not None and d < limit:
+                limit, best = d, ((d, q, p) if turned else (d, p, q))
+                if d <= 0.0:
+                    return best
+
+    def near_edges(x, y):
+        return [(x.verts[i], x.verts[j]) for i, j in _edges(x)
+                if all(min(x.verts[i][k], x.verts[j][k]) <= y.hi[k] + limit
+                       and max(x.verts[i][k], x.verts[j][k]) >= y.lo[k] - limit for k in range(3))]
+    ea, eb = near_edges(a, b), near_edges(b, a)
+    if not ea or not eb or len(ea) * len(eb) > _EDGE_PAIRS:
+        return best
+    pa, qa = (np.array([tuple(e[k]) for e in ea])[:, None, :] for k in (0, 1))
+    pb, qb = (np.array([tuple(e[k]) for e in eb])[None, :, :] for k in (0, 1))
+    u, v, w = qa - pa, qb - pb, pa - pb
+    uu, uv, vv = (u * u).sum(-1), (u * v).sum(-1), (v * v).sum(-1)
+    uw, vw = (u * w).sum(-1), (v * w).sum(-1)
+    den = uu * vv - uv * uv
+    with np.errstate(divide="ignore", invalid="ignore"):
+        s = np.where(den > 1e-12 * uu * vv, (uv * vw - vv * uw) / den, 0.0)
+        s = np.clip(np.nan_to_num(s), 0.0, 1.0)
+        t = np.clip(np.nan_to_num((uv * s + vw) / vv), 0.0, 1.0)
+        s = np.clip(np.nan_to_num((uv * t - uw) / uu), 0.0, 1.0)
+    ca, cb = pa + u * s[..., None], pb + v * t[..., None]
+    d2 = ((ca - cb) ** 2).sum(-1)
+    i, j = np.unravel_index(int(d2.argmin()), d2.shape)
+    d = float(d2[i, j]) ** 0.5
+    if d < limit:
+        best = (d, mathutils.Vector(ca[i, j].tolist()), mathutils.Vector(cb[i, j].tolist()))
+    return best
+
+
+def _box_gap(a, b):
+    return sum(max(0.0, b.lo[k] - a.hi[k], a.lo[k] - b.hi[k]) ** 2 for k in range(3)) ** 0.5
+
+
+def named_shells(objs, use_eval=True, tail="NOTHING was measured."):
+    """[(object name, its part number or None when it is one part, _Shell)] of every loose part."""
+    from .ops_query import world_tris                        # noqa: PLC0415
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    out = []
+    for o in objs:
+        geo = world_tris(o, depsgraph, use_eval, True)
+        if not geo["tris"]:
+            continue
+        shells = _shells(geo)
+        out += [(o.name, i if len(shells) > 1 else None, s) for i, s in enumerate(shells)]
+        if len(out) > MAX_SHELLS:
+            raise MifOpError("more than %d loose parts to compare - pass fewer objects, or weld the mesh. %s"
+                             % (MAX_SHELLS, tail))
+    return out
+
+
+def _label(row):
+    return {"object": row[0]} if row[1] is None else {"object": row[0], "part": row[1]}
+
+
+def _said(row):
+    return row[0] if row[1] is None else "%s part %d" % (row[0], row[1])
+
+
+def part_gaps(objs, max_gap=None, near_touch=None, use_eval=True, cap=50, tail="NOTHING was measured.", only=None):
+    """How far the loose parts of `objs` stand from each other, in world units.
+
+    max_gap: every part whose nearest neighbour is farther, `farApart`. near_touch: pairs closer than this that neither
+    touch nor overlap, `nearTouches` (True: 1 % of the smaller part's longest side), each with the move that closes the
+    gap. Found 2026-12-08: lettering 18 mm behind a panel passed as near, since the floating limits are a share of the
+    model's size; and a handle a few millimetres off its mug shows only in a render. only: an object's name - near pairs
+    without a part of it are not looked at."""
+    from .ops_query import _inside_parity                    # noqa: PLC0415
+    began = time.time()
+    rows = named_shells(objs, use_eval, tail)
+    out = {"objects": len(objs), "parts": len(rows)}
+    sizes = [max(s.hi[k] - s.lo[k] for k in range(3)) for _n, _i, s in rows]
+    far, pairs, late = [], [], 0
+    for i, me in enumerate(rows):
+        if time.time() - began > MAX_SECONDS:
+            late = len(rows) - i
+            break
+        order = sorted((_box_gap(me[2], o[2]), j) for j, o in enumerate(rows) if j != i)
+        best = None
+        for d_box, j in order:
+            other = rows[j]
+            small = min(sizes[i], sizes[j])
+            tol = 0.01 * small if near_touch is True else (near_touch or 0.0)
+            look_near = bool(near_touch) and j > i and d_box <= tol and (only is None or only in (me[0], other[0]))
+            look_far = max_gap is not None and (best is None or (best[0] > max_gap and d_box < best[0]))
+            if not look_near and not look_far:
+                if max_gap is None and near_touch is not True and d_box > tol:
+                    break                                    # sorted by box distance: nothing after it is nearer
+                continue
+            if d_box <= 0.0 and me[2].tree.overlap(other[2].tree):
+                best = (0.0, None, None, j)
+                continue
+            reach = max(tol if look_near else 0.0, (best[0] if best else 1e18) if look_far else 0.0)
+            got = closest(me[2], other[2], reach * (1.0 + 1e-9))
+            if got is None:
+                continue
+            if best is None or got[0] < best[0]:
+                best = got + (j,)
+            if look_near and _TOUCH * small < got[0] <= tol:
+                pairs.append((got, i, j))
+        if max_gap is not None and best is not None and best[0] > max_gap:
+            far.append(dict(_label(me), gap=round(best[0], 6), gapMm=round(best[0] * 1000.0, 3), nearest=_label(rows[best[3]]),
+                            at=[round(c, 5) for c in best[1]], faces=len(me[2].tris)))
+        elif max_gap is not None and best is None:
+            far.append(dict(_label(me), gap=None, nearest=None, faces=len(me[2].tris),
+                            note="there is no other part to measure to"))
+    if max_gap is not None:
+        far.sort(key=lambda r: -(r["gap"] or float("inf")))
+        out.update(maxGap=max_gap, farApart=far[:cap], farApartCount=len(far))
+    if near_touch:
+        near_rows, warnings = [], []
+        for (d, p, q), i, j in sorted(pairs, key=lambda r: r[0][0]):
+            a, b = rows[i], rows[j]
+            if any(y.closed and _inside_parity(y.tree, x.verts[0], 0.0, (y.lo, y.hi)) for x, y in ((a[2], b[2]), (b[2], a[2]))):
+                continue                                     # one is inside the other: overlapping solids, not a near miss
+            who, by = (a, q - p) if sizes[i] <= sizes[j] else (b, p - q)
+            by = [round(c, 6) for c in by]
+            near_rows.append({"a": _label(a), "b": _label(b), "gap": round(d, 7), "gapMm": round(d * 1000.0, 4),
+                              "at": [round((p[k] + q[k]) * 0.5, 5) for k in range(3)],
+                              "fix": {"move": _label(who), "by": by, "or": "join them (join_objects), or bridge the gap"}})
+            if len(warnings) < 5:
+                warnings.append("%s and %s are %.4g mm apart and do not touch, near %s - move %s by %s, or join them"
+                                % (_said(a), _said(b), d * 1000.0, near_rows[-1]["at"], _said(who), by))
+        out.update(nearTouch="1 % of the smaller part" if near_touch is True else near_touch, nearTouches=near_rows[:cap],
+                   nearTouchCount=len(near_rows))
+        if warnings:
+            out["warnings"] = warnings
+    if late:
+        out["notMeasured"] = {"parts": late, "why": "stopped after %d seconds - pass fewer objects" % MAX_SECONDS}
+    return out
+
+
+def floating_parts(objs, near, use_eval=True, cap=40):
+    """The loose parts of all `objs` as one assembly: groups that touch (within `near`) are one, and every group but the
+    one with the most surface floats. Rows name the objects; `held` lists the objects none of whose parts float."""
+    rows = named_shells(objs, use_eval)
+    parent = list(range(len(rows)))
+    for i, a in enumerate(rows):
+        for j in range(i + 1, len(rows)):
+            b = rows[j]
+            if not _meet(a[2], b[2], near) or _find(parent, i) == _find(parent, j):
+                continue
+            if a[2].tree.overlap(b[2].tree) or closest(a[2], b[2], near * (1.0 + 1e-9)) is not None:
+                parent[_find(parent, i)] = _find(parent, j)
+    groups, area = {}, {}
+    for i, r in enumerate(rows):
+        g = _find(parent, i)
+        groups.setdefault(g, []).append(i)
+        area[g] = area.get(g, 0.0) + sum((r[2].verts[t[1]] - r[2].verts[t[0]]).cross(r[2].verts[t[2]] - r[2].verts[t[0]]).length
+                                         for t in r[2].tris) * 0.5
+    if not groups:
+        return {"floatingParts": [], "held": []}
+    body = max(area, key=area.get)
+    out = []
+    for g, idx in groups.items():
+        if g == body:
+            continue
+        best = None
+        for i in idx:
+            for j in range(len(rows)):
+                if _find(parent, j) == g:
+                    continue
+                if best is None or _box_gap(rows[i][2], rows[j][2]) < best[0][0]:
+                    got = closest(rows[i][2], rows[j][2], best[0][0] if best else 1e18)
+                    if got:
+                        best = (got, j)
+        out.append({"parts": [_label(rows[i]) for i in idx[:10]], "partCount": len(idx),
+                    "objects": sorted({rows[i][0] for i in idx}), "gap": round(best[0][0], 6) if best else None,
+                    "gapMm": round(best[0][0] * 1000.0, 3) if best else None,
+                    "nearest": _label(rows[best[1]]) if best else None})
+    out.sort(key=lambda r: -(r["gap"] or 0.0))
+    loose = {n for r in out for n in r["objects"]}
+    return {"floatingParts": out[:cap], "floatingCount": len(out), "touchWithin": near,
+            "held": [o.name for o in objs if o.name not in loose]}
+
+
 def _same(a, b, near):
     """Two copies of one thing in one place: every corner of each lies on the other."""
     for mine, other in ((a, b), (b, a)):

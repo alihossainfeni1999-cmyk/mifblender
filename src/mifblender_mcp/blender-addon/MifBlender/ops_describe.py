@@ -589,12 +589,21 @@ def _split_false_aliases(tree, fn_name, rows):
 def _code_rows(tree, fn_name, rows, missing):
     """The handler's own reads: take_float / take_int / take_bool / take(kind=...) of a key, with a literal default -
     the type and default the CODE uses, filled in where the docstring did not say, and a row (source code) for a key
-    the docstring never mentions. uv_pack's margin (take_float, default 0.02) is one."""
-    fn = next((n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == fn_name), None)
+    the docstring never mentions. uv_pack's margin (take_float, default 0.02) is one. The functions of the same module the
+    handler hands its params to are read too, after it: uv_pack checks its keys and gives them to _uv_pack_one, and since
+    that split (found 2026-12-26) every default it reads there was reported as unknown."""
+    fns = {n.name: n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)}
+    fn = fns.get(fn_name)
     if fn is None:
         return rows, missing
-    reads = {}
+    handed = []
     for node in ast.walk(fn):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in fns \
+                and node.func.id != fn_name and node.args and isinstance(node.args[0], ast.Name) \
+                and node.args[0].id == "params":
+            handed.append(fns[node.func.id])
+    reads = {}
+    for node in [n for f in [fn] + handed for n in ast.walk(f)]:
         if not isinstance(node, ast.Call):
             continue
         name = getattr(node.func, "id", None) or getattr(node.func, "attr", None)

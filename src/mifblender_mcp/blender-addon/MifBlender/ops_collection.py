@@ -51,7 +51,7 @@ _LINK_KEYS = {"collection", "name", "scene", "sceneName", "objects", "object", "
 _UNLINK_KEYS = {"collection", "name", "scene", "sceneName", "objects", "object", "allowOrphans"}
 _VIS_KEYS = {"collection", "name", "viewLayer", "hideViewport", "hideRender", "exclude",
              "hideInViewLayer", "indirectOnly", "holdout"}
-_DELETE_KEYS = {"collection", "name", "deleteObjects", "reparentTo"}
+_DELETE_KEYS = {"collection", "name", "deleteObjects", "reparentTo", "summary", "previewId"}
 _DUPLICATE_KEYS = {"collection", "name", "newName", "linked", "parent"}
 
 
@@ -672,6 +672,28 @@ def op_set_collection_visibility(params):
     }
 
 
+def delete_collection_target(params):
+    """(name, the collection to delete, where its rest goes) - or refused, before anything is written. The change cap's
+    preview runs this too, so a previewId is never made for a request the op would refuse."""
+    name = take(params, "collection", "name", required=True, kind=str)
+    coll = _find_collection(name, "delete_collection")
+    if coll is _scene_root():
+        raise MifOpError("that is the scene's root collection and cannot be deleted. NOTHING was "
+                         "changed.")
+    to_name = take(params, "reparentTo", kind=str)
+    target = _find_collection(to_name, "delete_collection") if to_name else _scene_root()
+    if target is coll:
+        raise MifOpError("reparentTo names the collection being deleted. NOTHING was changed.")
+    # A TARGET INSIDE THE COLLECTION (FOUND 2026-12-11, audit): its child collections are relinked under the target, so
+    # a descendant would be linked under itself - Blender refuses that, AFTER deleteObjects had already deleted the
+    # objects. Refused here, before anything is written.
+    if target is not _scene_root() and target.name in _walk(coll) - {coll.name}:
+        raise MifOpError("reparentTo '%s' is inside '%s', which is being deleted: its child collections would be linked "
+                         "under one of their own descendants. Pick a collection outside it. NOTHING was changed."
+                         % (target.name, coll.name))
+    return name, coll, target
+
+
 def op_delete_collection(params):
     """Remove a collection, and say what happened to the objects that were in it.
 
@@ -688,25 +710,14 @@ def op_delete_collection(params):
       deleteObjects (bool)      delete the objects too, instead of rehoming them. Default false.
       reparentTo (str)          where to rehome objects and child collections. Default scene root. Only objects
                                 the deletion would strand are rehomed; objectsKeptElsewhere names the rest.
+      summary (bool)            default false. true answers how many in place of every list of names
+      previewId (str)           deleteObjects over the change cap answers a preview; its id, alone, commits it
     """
     reject_unknown(params, _DELETE_KEYS, "delete_collection")
-    name = take(params, "collection", "name", required=True, kind=str)
-    coll = _find_collection(name, "delete_collection")
-    if coll is _scene_root():
-        raise MifOpError("that is the scene's root collection and cannot be deleted. NOTHING was "
-                         "changed.")
     delete_objects = take_bool(params, "deleteObjects", default=False)
+    summary = take_bool(params, "summary", default=False)
+    name, coll, target = delete_collection_target(params)
     to_name = take(params, "reparentTo", kind=str)
-    target = _find_collection(to_name, "delete_collection") if to_name else _scene_root()
-    if target is coll:
-        raise MifOpError("reparentTo names the collection being deleted. NOTHING was changed.")
-    # A TARGET INSIDE THE COLLECTION (FOUND 2026-12-11, audit): its child collections are relinked under the target, so
-    # a descendant would be linked under itself - Blender refuses that, AFTER deleteObjects had already deleted the
-    # objects. Refused here, before anything is written.
-    if target is not _scene_root() and target.name in _walk(coll) - {coll.name}:
-        raise MifOpError("reparentTo '%s' is inside '%s', which is being deleted: its child collections would be linked "
-                         "under one of their own descendants. Pick a collection outside it. NOTHING was changed."
-                         % (target.name, coll.name))
 
     members = list(coll.objects)
     children = list(coll.children)
@@ -770,6 +781,12 @@ def op_delete_collection(params):
         raise MifOpError("delete_collection removed '%s' and read back: rehomed but not in '%s': %s; relinked but not "
                          "its child: %s; deleted but still present: %s. The collection IS gone - check the scene."
                          % (name, target.name, not_rehomed or "none", not_relinked or "none", still_there or "none"))
+    if summary:
+        return {"ok": True, "deletedCollection": name, "objectsDeleted": len(deleted), "objectsRehomed": len(rehomed),
+                "objectsRehomedTo": target.name if rehomed else None, "childCollectionsRelinked": len(relinked),
+                "objectsInNoCollection": len(homeless), "objectsKeptElsewhere": len(kept),
+                "jointsRemovedWithBodies": len(joints) or None, "freedRigidBodyBakes": len(freed) or None,
+                "rigidBodyBakesNotFreed": len(not_freed) or None, "summary": True}
     return {
         "ok": True,
         "deletedCollection": name,

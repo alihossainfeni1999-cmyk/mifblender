@@ -38,6 +38,7 @@ import bmesh
 import bpy
 from mathutils import Matrix, Vector
 
+from .ops_common import own_layers
 from .ops_common import (MifOpError, file_before, finite_floats, get_object, reject_unknown,
                          replaced_fields, rotation_is_identity, take, take_bool, take_float, take_int)
 from .ops_common import remove_objects
@@ -884,13 +885,13 @@ def _evaluated_mesh(obj):
     dg = bpy.context.evaluated_depsgraph_get()
     dg.update()
     ev = obj.evaluated_get(dg)
-    return bpy.data.meshes.new_from_object(ev)
+    return own_layers(bpy.data.meshes.new_from_object(ev))
 
 
 def boolean_into(target_mesh, target_matrix, cutters, operation):
     """target_mesh after BOOLEAN `operation` ('DIFFERENCE', 'UNION', 'INTERSECT') with each cutter object in turn, on a
     scratch object - the target's own object and its other modifiers are not touched. Returns a new mesh datablock."""
-    scratch = _temp_object("_mif_print_bool", target_mesh.copy(), target_matrix)
+    scratch = _temp_object("_mif_print_bool", own_layers(target_mesh.copy()), target_matrix)
     made = []
     try:
         for c in cutters:
@@ -1078,7 +1079,7 @@ def op_print_shell(params):
     if max(sc) - min(sc) > 1e-6 * max(sc):
         raise MifOpError("'%s' is scaled unevenly (%s), so one wall thickness in its own units is several in the world "
                          "- apply its scale first. %s" % (obj.name, _r(sc, 4), tail))
-    scratch = _temp_object("_mif_print_shell", obj.data.copy(), obj.matrix_world.copy())
+    scratch = _temp_object("_mif_print_shell", own_layers(obj.data.copy()), obj.matrix_world.copy())
     cutters = []
     try:
         mod = scratch.modifiers.new("_mif_solid", "SOLIDIFY")

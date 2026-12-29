@@ -55,14 +55,71 @@ def _inside(target, root):
     return t == r or t.startswith(r.rstrip("\\/") + os.sep)
 
 
-def check(target, project=None, scratch=()):
-    """None when `target` may be written; else the refusal dict (ok False, nothing written).
-
-    project: the project folder, or None when this backend has none. scratch: the backend's scratch folder(s)."""
+def _roots(project, scratch):
+    """([(kind, folder)], problem): the project, the scratch folder(s), then the listed ones; the same folder once."""
     named = [("project", project)] if project else []
     named += [("scratch", s) for s in scratch if s]
     folders, problem = listed_folders()
     named += [("listed", f) for f in folders]
+    out, seen = [], set()
+    for kind, root in named:
+        try:
+            key = _real(root)
+        except (OSError, ValueError):
+            key = root
+        if key not in seen:
+            seen.add(key)
+            out.append((kind, os.path.abspath(root)))
+    return out, problem
+
+
+def describe(project=None, scratch=()):
+    """What check() allows, said before anything is written: {folders: [{kind, path}], setting, howToAdd, problem?}.
+
+    A caller used to learn this from the refusal of its first save, minutes into the work (found 2026-12-25)."""
+    named, problem = _roots(project, scratch)
+    path = roots_file()
+    out = {"folders": [{"kind": k, "path": r} for k, r in named], "setting": path,
+           "howToAdd": ("a person adds a folder by listing it in %s, for example %s, keeping what is listed; the next call "
+                        "reads it, with no restart" % (path, json.dumps({"folders": ["<folder>"]})))}
+    if problem:
+        out["problem"] = problem
+    return out
+
+
+def add_folder(folder):
+    """List one more folder in the setting file: (added, folders now listed). For the setup command a person runs, never
+    for a tool an assistant calls. Raises ValueError when the folder is missing or the file is not one to add to."""
+    full = os.path.abspath(os.path.expanduser(folder))
+    if not os.path.isdir(full):
+        raise ValueError("%s is not a folder" % full)
+    if os.path.dirname(full) == full:
+        raise ValueError("%s is a whole drive - name a folder on it" % full)
+    folders, problem = listed_folders()
+    if problem:
+        raise ValueError(problem + "; correct or remove it first")
+    if any(_real(f) == _real(full) for f in folders):
+        return False, folders
+    path = roots_file()
+    data = {}
+    if os.path.isfile(path):
+        with open(path, "r", encoding="utf-8-sig") as fh:
+            data = json.load(fh)                         # another key in the file is kept
+    data["folders"] = [f.replace("\\", "/") for f in folders + [full]]
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2)
+    os.replace(tmp, path)
+    return True, data["folders"]
+
+
+def check(target, project=None, scratch=()):
+    """None when `target` may be written; else the refusal dict (ok False, nothing written).
+
+    project: the project folder, or None when this backend has none. scratch: the backend's scratch folder(s)."""
+    named, problem = _roots(project, scratch)
+    folders = [r for k, r in named if k == "listed"]
     for _kind, root in named:
         try:
             if _inside(target, root):

@@ -651,7 +651,9 @@ def op_save_file(params):
 
     params:
       filepath (str, required)   where to write. .blend is appended if absent.
-      overwrite (bool)           default False. An existing file is REFUSED without this.
+      overwrite (bool)           default False, and true for the session's own file: saving the file you have open is
+                                 what a save is. Any other existing file is REFUSED without this; overwrite false
+                                 refuses the session's own file too.
       repointSession (bool)      default False. When false the session keeps its current filepath
                                  and this is a save-a-copy; when true, subsequent saves go here.
       copy (bool)                Blender's own name for the same choice, the other way round: true is the default
@@ -706,7 +708,8 @@ def op_save_file(params):
     if not path.lower().endswith(".blend"):
         path += ".blend"
 
-    overwrite = take_bool(params, "overwrite", default=False)
+    # THE SESSION'S OWN FILE NEEDS NO overwrite (FOUND 2026-12-06: every working session paid one refused save first).
+    overwrite = take_bool(params, "overwrite", default=_same_file(bpy.data.filepath or "", path))
     existed = os.path.isfile(path)
     if existed and not overwrite:
         raise MifOpError("'%s' already exists and overwrite was not asked for. NOTHING was saved."
@@ -803,6 +806,7 @@ def op_save_file(params):
     # pink textures when its images are missing, or point at absolute paths of this one. manage_external_data's report,
     # taken after the save; a warning names them, and that op packs or relativizes them.
     from .ops_datablock import _external_rows   # noqa: PLC0415 - the one external-file reader
+    from .ops_viewport import clip_warning      # noqa: PLC0415
     # ONLY WHAT THE FILE HOLDS (FOUND 2026-12-06): purgedOrphans named bump_tip10.png and externalFiles.absolute still
     # listed it - the session keeps a purged image, the written file does not. written_only reads the rows the way
     # the save wrote them; leftOutPurged counts the external files the purge took with it.
@@ -840,6 +844,7 @@ def op_save_file(params):
         "keptUnused": {k: sorted(v) for k, v in kept.items()} or None,
         "externalFiles": external,
         "externalFilesWarning": ext_warning,
+        "viewClipWarning": clip_warning(),
         "filepath": path,
         "fileBytes": size,
         "compressedOnDisk": compressed_on_disk,
@@ -917,7 +922,9 @@ def _session_jobs():
             ties.append({"kind": "recipe_detail_bake", "jobId": jid, "poll": "recipe_detail_bake {jobId: '%s'}" % jid})
     for jid, job in list(ops_gamebake._JOBS.items()):            # noqa: SLF001
         running = job["popen"].poll() is None
-        pending = job.get("baked") is not None and job.get("bakedResult") is None
+        # a job whose process ended with nothing finished has no material left to make here (found 2026-12-08)
+        pending = (job.get("baked") is not None and job.get("bakedResult") is None
+                   and not (not running and ops_gamebake.job_is_dead(job)))
         if jid in detail_bakes:
             continue
         row = {"kind": "bake_texture_set", "jobId": jid, "running": running,
@@ -1103,7 +1110,7 @@ def op_open_file(params):
 
 
 _PURGE_KEYS = ("confirm", "recursive", "only", "clearFakeUser", "dryRun", "previewId", "previewTtlSeconds",
-               "maxReported")
+               "maxReported", "summary")
 
 # WHAT TAKES A DATABLOCK'S LAST USER AWAY, per type - so a refusal over a datablock still in use can say
 # how to unlink it first. Blender's lifecycle is unlink-then-purge (see op_purge_orphans).
@@ -1122,7 +1129,7 @@ _UNLINK_HINTS = {
 }
 
 
-def _purge_named(entries, recursive, clear_fake=False):
+def _purge_named(entries, recursive, clear_fake=False, summary=False):
     """purge_orphans {only: [...]}: remove exactly the NAMED orphans, all or nothing.
 
     A FAKE USER IS A REQUEST TO KEEP, so a named datablock carrying one is refused - unless the call also
@@ -1162,6 +1169,9 @@ def _purge_named(entries, recursive, clear_fake=False):
     for c, n in rows:
         purged.setdefault(c, []).append(n)
     untouched = sum(len(v) for v in orphans_before.values()) - len(rows)
+    if summary:
+        return {"purged": len(rows), "purgedByType": {k: len(v) for k, v in purged.items()}, "only": True,
+                "recursive": False, "orphansRemaining": after_total, "summary": True}
     return {"purged": len(rows),
             "purgedByType": {k: len(v) for k, v in purged.items()},
             "purgedNames": {k: sorted(v) for k, v in purged.items()},
@@ -1301,7 +1311,8 @@ def op_purge_orphans(params):
 
     A PREVIEW NAMES AT MOST 20 (2026-12-11): wouldPurgeCount and wouldPurgeByType count every one, wouldPurge and the
     changes rows name the first 20 (maxReported, up to 200, names more), wouldPurgeOmitted says how many were left out,
-    and the commit still takes every data-block the preview planned.
+    and the commit still takes every data-block the preview planned. summary:true names none, in the preview, its commit
+    and a plain purge alike: the counts by type only.
 
     dryRun:true IS THE BULK PREVIEW: every data-block the purge would take, with its users
     and fake user before, and a previewId - no confirm needed to look. {previewId} alone commits it and stands in for
@@ -1337,8 +1348,9 @@ def op_purge_orphans(params):
             "file_info reports exactly what would go, by type, and changes nothing.")
 
     recursive = take_bool(params, "recursive", default=False)
+    summary = take_bool(params, "summary", default=False)
     if only is not None:
-        return _purge_named(only, recursive, take_bool(params, "clearFakeUser", default=False))
+        return _purge_named(only, recursive, take_bool(params, "clearFakeUser", default=False), summary)
     if take_bool(params, "clearFakeUser", default=False):
         raise MifOpError("clearFakeUser needs `only` - it clears the fake user on the datablocks NAMED there. A "
                          "file-wide fake-user clear is not something to ask for by accident. NOTHING was purged.")
@@ -1356,7 +1368,7 @@ def op_purge_orphans(params):
             removed[kind] = gone
     return {"purged": before_total - after_total,
             "purgedByType": {k: len(v) for k, v in removed.items()},
-            "purgedNames": removed,
+            "purgedNames": None if summary else removed,
             "recursive": recursive,
             "orphansRemaining": after_total}
 
@@ -1384,6 +1396,7 @@ def _would_purge(targets, request=None):
     return {"wouldPurge": targets[:shown], "wouldPurgeCount": len(targets),
             "wouldPurgeByType": dict(sorted(by_type.items(), key=lambda kv: (-kv[1], kv[0]))),
             "wouldPurgeOmitted": max(0, len(targets) - shown)}
+    # (summary:true shows none of the names: ops_preview.shown_cap)
 
 
 def _purge_state(db):
@@ -1412,6 +1425,8 @@ def _plan_purge_orphans(request):
     commit = {"confirm": True, "only": [c["target"] for c in changes]}
     if clear_fake:
         commit["clearFakeUser"] = True
+    if take_bool(request, "summary", default=False):
+        commit["summary"] = True
     return {"changes": changes, "unchanged": [], "context": [], "commit": commit,
             "response": dict(_would_purge(commit["only"], request), recursive=False)}
 

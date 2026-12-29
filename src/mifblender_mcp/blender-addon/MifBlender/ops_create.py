@@ -48,7 +48,8 @@ import re
 import bmesh
 import bpy
 
-from .ops_common import (colorspace_set, remove_objects, data_name_report, write_rna_property, MifOpError, assign_id_name, check_axis_dict, finite_float, finite_floats,
+from .ops_common import own_layers
+from .ops_common import (colorspace_set, face_selection, remove_objects, data_name_report, write_rna_property, MifOpError, assign_id_name, check_axis_dict, finite_float, finite_floats,
                          finite_int, get_object, mesh_counts, mesh_shape, object_info, outside_view_layer_note,
                          reject_unknown, require_editable, rnd, selection_restore,
                          selection_snapshot, select_only, take, take_bool, take_float, take_int, drawn_instances,
@@ -1412,7 +1413,7 @@ def _cutter_mesh(cutter):
     """A new mesh of the cutter as the boolean sees it - its modifiers applied, every data layer kept. The caller
     removes it."""
     depsgraph = bpy.context.evaluated_depsgraph_get()
-    return bpy.data.meshes.new_from_object(cutter, preserve_all_data_layers=True, depsgraph=depsgraph)
+    return own_layers(bpy.data.meshes.new_from_object(cutter, preserve_all_data_layers=True, depsgraph=depsgraph))
 
 
 def _mesh_shells(mesh):
@@ -1554,7 +1555,7 @@ def _boolean_in_turn(params, names, listed, cleanup=None):
     topology_before = _boolean_mesh_health(target)
     shape_before = mesh_shape(target.data.vertices)
     mesh_name = target.data.name
-    backup = target.data.copy()
+    backup = own_layers(target.data.copy())
     temps, steps, shells_by_cutter = [], [], {}
     sub = {k: v for k, v in params.items() if k not in ("cutter", "deleteCutter", "cleanup")}
     # THE CLEANUP RUNS ONCE, AFTER THE LAST CUT, over every face any of the cuts made or touched.
@@ -2155,7 +2156,10 @@ def join_unreachable(objs):
         elif obj.hide_get() or obj.hide_viewport:
             out.append("%s (hidden)" % obj.name)
         elif not obj.visible_get():
-            out.append("%s (hidden by a collection it is in)" % obj.name)
+            # the collections in its way up, by name: "unhide them" is a second look-up when the reply does not say which
+            hidden = sorted(c.name for c in bpy.data.collections if c.hide_viewport and obj.name in c.all_objects)
+            out.append("%s (hidden by a collection it is in%s)"
+                       % (obj.name, ": " + ", ".join(hidden[:4]) if hidden else ", switched off in this view layer"))
     return out
 
 
@@ -2252,11 +2256,15 @@ def op_join_objects(params):
     if not hasattr(names, "__len__") or isinstance(names, str):
         raise MifOpError("objects must be a list of object names to join INTO target")
     sources = [get_object(n, want_mesh=True) for n in names]
-    if target in sources:
-        raise MifOpError("'%s' is both the target and a source - a join cannot consume its own "
-                         "target. NOTHING was changed." % target.name)
+    # THE TARGET IN ITS OWN SOURCE LIST IS LEFT OUT (2026-12-25): "join these five into the first" names all five, and was
+    # refused. It cannot mean anything else, and the reply says it was done.
+    target_listed = target in sources
+    sources = [s for s in sources if s is not target]
     if not sources:
-        raise MifOpError("objects[] is empty - nothing to join. NOTHING was changed.")
+        raise MifOpError("objects[] %s - nothing to join. NOTHING was changed."
+                         % ("names only the target itself" if target_listed else "is empty"))
+    if target_listed:
+        names = [n for n in names if get_object(n, want_mesh=True) is not target]
 
     view_layer = bpy.context.view_layer
     unreachable = join_unreachable([target] + sources)
@@ -2277,7 +2285,7 @@ def op_join_objects(params):
         joining = []
         for src in sources:
             dup = src.copy()
-            dup.data = src.data.copy()
+            dup.data = own_layers(src.data.copy())
             for coll in src.users_collection:
                 coll.objects.link(dup)
             joining.append(dup)
@@ -2337,7 +2345,9 @@ def op_join_objects(params):
     slots_after = [s.material.name if s.material else None for s in target.material_slots]
     if visible:
         target.hide_render = False                  # visible: the joined mesh renders (a hidden part made it keep hide_render)
+    from .ops_mesh import block_out_row                                   # noqa: PLC0415
     return {
+        **block_out_row([target]),
         "target": target.name,
         "hideRender": target.hide_render,
         "hideRenderNote": ("the joined mesh is hidden from render, as the target was - a bake on it fails 'not enabled "
@@ -2365,6 +2375,8 @@ def op_join_objects(params):
                             "a Weighted Normal), or apply them on the sources before joining."
                             % (target.name, "; ".join("%s: %s" % (k, ", ".join(v)) for k, v in dropped_mods.items())))
         if dropped_mods else None,
+        **({"targetWasListed": "'%s' was in the list too; it is what the others were joined into" % target.name}
+           if target_listed else {}),
         **(selected or {}),
     }
 
@@ -2488,8 +2500,9 @@ def _join_armatures(target, params):
     if bad:
         raise MifOpError("an armature joins only armatures; %s %s not. %s" % (", ".join(bad), "is" if len(bad) == 1
                                                                               else "are", tail))
-    if target in sources:
-        raise MifOpError("'%s' is both the target and a source. %s" % (target.name, tail))
+    sources = [s for s in sources if s is not target]                # listed with the rest: left out, as for meshes
+    if not sources:
+        raise MifOpError("objects names only the target itself - nothing to join. %s" % tail)
     suffix = take(params, "renameSuffix", default=".001", kind=str)
     m = re.match(r"^(.*?)(\d+)$", suffix)
     stem, width, start = (m.group(1), len(m.group(2)), int(m.group(2))) if m else (suffix, 0, 0)
@@ -2600,23 +2613,7 @@ def _sep_pick(params, obj, bm):
     bm.faces.ensure_lookup_table()
     bm.edges.ensure_lookup_table()
     if given[0] == "faces":
-        raw = params["faces"]
-        if isinstance(raw, dict):
-            # A select_faces REPLY: its indices, unless it listed fewer than it matched.
-            if (raw.get("indicesReturned") is not None and raw.get("matched") is not None
-                    and raw["indicesReturned"] < raw["matched"]):
-                raise MifOpError("that select_faces reply is truncated - it matched %s faces and listed %s. Raise its "
-                                 "limit, or pass the indices. NOTHING was changed."
-                                 % (raw["matched"], raw["indicesReturned"]))
-            raw = raw.get("indices")
-        if not isinstance(raw, (list, tuple)) or not raw:
-            raise MifOpError("faces is a non-empty list of face indices, or a select_faces reply. NOTHING was changed.")
-        n = len(bm.faces)
-        bad = [i for i in raw if isinstance(i, bool) or not isinstance(i, int) or not 0 <= i < n]
-        if bad:
-            raise MifOpError("faces %s are not face indices of '%s' (it has %d). NOTHING was changed."
-                             % (bad[:10], obj.name, n))
-        return [bm.faces[i] for i in dict.fromkeys(raw)], []
+        return [bm.faces[i] for i in face_selection(params["faces"], obj, "faces")], []
     if given[0] == "vertexGroup":
         gname = take(params, "vertexGroup", kind=str)
         vg = obj.vertex_groups.get(gname)
@@ -2673,7 +2670,7 @@ def _separate_selection(params, obj):
         bm.free()
     # THE NEW OBJECT: a copy of the object and its data, cut down to the selection.
     new_obj = obj.copy()
-    new_obj.data = obj.data.copy()
+    new_obj.data = own_layers(obj.data.copy())
     for coll in obj.users_collection:
         coll.objects.link(new_obj)
     if new_name:
@@ -2724,8 +2721,9 @@ def op_separate_mesh(params):
     appeared rather than predicting names. A separate that produces nothing means the mesh had
     nothing to split on, reported as a measured zero rather than as bare success.
 
-    MODE "selection" (2026-10-05): faces (indices, or a select_faces reply - refused when it listed fewer than it
-    matched), vertexGroup (the faces whose every vertex weighs minWeight or more, default 0.5) or loop (edge indices,
+    MODE "selection" (2026-10-05): faces (indices; {ranges: [[start, end], ...]} or {start, end}, end not included;
+    {faceRanges: a join reply's, part: "Name"}, so a join and a separate undo each other; {materials: [...]}; or a
+    select_faces reply - refused when it listed fewer than it matched), vertexGroup (the faces whose every vertex weighs minWeight or more, default 0.5) or loop (edge indices,
     or {near: [x,y,z]} | {vertex: i} | {edge: i} | {index: i}: an open boundary loop as fill_mesh_loop names one) go to
     ONE new object - a sleeve's lower band split off as a cuff, a cup's rim loop copied out for the coffee surface,
     which went through a material slot and mode material before. duplicate true copies them and leaves the source
@@ -7159,9 +7157,13 @@ def _replace_mesh_data(obj, mesh, groups, slots_given, params, placed, want_scal
 # ---------------------------------------------------------------------------
 
 _DUPLICATE_KEYS = ("objects", "object", "name", "names", "suffix", "linked", "collection", "offset", "rotation",
-                   "scale", "includeChildren", "hide", "visible",
+                   "scale", "includeChildren", "hide", "visible", "keepParent",
                    # how much of each copy the reply reads back (1.5.6): names | errors | full
-                   "results")
+                   "results",
+                   # a layout: one copy per row, inline or from a .json file (2026-12-25)
+                   "placements", "placementsFile")
+_PLACEMENT_KEYS = {"source", "name", "location", "rotation", "scale", "collection"}
+_PLACEMENTS_MAX = 20000             # a design choice: above it a scatter or a collection instance is the right tool
 _DUPLICATE_RESULTS = ("names", "errors", "full")
 _DUPLICATE_FULL_UP_TO = 10          # copies read back whole by default; above it the reply lists their names
 
@@ -7184,7 +7186,7 @@ def copy_object(src, linked, name=None):
     on a clash)."""
     new = src.copy()
     if not linked and src.data is not None:
-        new.data = src.data.copy()
+        new.data = own_layers(src.data.copy())
     wanted = name if name is not None else src.name
     assign_id_name(new, wanted, bpy.data.objects)
     if not linked and new.data is not None:
@@ -7230,6 +7232,34 @@ def _world_from_basis(obj):
     return _world_from_basis(obj.parent) @ obj.matrix_parent_inverse @ obj.matrix_basis
 
 
+def _lod_group_of(obj):
+    """The Empty above obj whose fbx_type is LodGroup (build_lod_chain's), or None."""
+    p = obj.parent
+    while p is not None:
+        if p.type == "EMPTY" and p.get("fbx_type") == "LodGroup":
+            return p
+        p = p.parent
+    return None
+
+
+def _lod_membership(made):
+    """{lodGroups, lodGroupNote} for copies that sit under a LodGroup Empty, {} when none does. FOUND 2026-12-11: linked
+    copies of a LOD0 kept its parent, so export_mesh with lodGroups wrote every copy into that mesh's FBX - four-node
+    exports came out with up to ten nodes, and nothing in the duplicate's reply had said it."""
+    groups = {}
+    for o in made:
+        grp = _lod_group_of(o)
+        if grp is not None:
+            groups.setdefault(grp.name, []).append(o.name)
+    if not groups:
+        return {}
+    return {"lodGroups": {g: {"copies": len(n), "names": n[:20]} for g, n in groups.items()},
+            "lodGroupNote": ("%d cop%s sit under a LodGroup Empty (%s), so export_mesh with lodGroups writes them into that "
+                             "group's file as extra nodes. keepParent false leaves the parent and keeps the place."
+                             % (sum(len(n) for n in groups.values()),
+                                "y" if sum(len(n) for n in groups.values()) == 1 else "ies", ", ".join(sorted(groups)[:5])))}
+
+
 def _duplicate_rows(copies, mode):
     """The reply's copies, cut to `results` (FOUND 2026-12-05: duplicating 85 objects answered about 25,000 characters,
     a full read-back per copy, when the caller needed only the names). The copies' names are always listed, in source
@@ -7254,6 +7284,181 @@ def _duplicate_rows(copies, mode):
     return out
 
 
+def _placement_rows(params, tail):
+    """The rows of placements or placementsFile, each checked and resolved: source object, name, transform, collection."""
+    import json   # noqa: PLC0415
+    import os     # noqa: PLC0415
+    raw, path = params.get("placements"), params.get("placementsFile")
+    if path is not None:
+        if raw is not None:
+            raise MifOpError("pass placements (inline) OR placementsFile (a .json path), not both. %s" % tail)
+        full = bpy.path.abspath(path) if isinstance(path, str) else ""
+        if not os.path.isfile(full):
+            raise MifOpError("placementsFile %r is not a file. %s" % (path, tail))
+        try:
+            with open(full, encoding="utf-8") as fh:
+                raw = json.load(fh)
+        except (OSError, ValueError) as exc:
+            raise MifOpError("placementsFile '%s' is not readable JSON: %s. %s" % (path, str(exc)[:200], tail))
+        if isinstance(raw, dict):
+            raw = raw.get("placements")
+    if not isinstance(raw, list) or not raw:
+        raise MifOpError("placements is a non-empty list of {source, name, location, rotation, scale, collection}. %s" % tail)
+    if len(raw) > _PLACEMENTS_MAX:
+        raise MifOpError("placements holds %d rows, over the %d one call takes. %s" % (len(raw), _PLACEMENTS_MAX, tail))
+    top = bpy.context.scene.collection
+    rows, seen = [], {}
+    for i, r in enumerate(raw):
+        where = "placements[%d]" % i
+        if not isinstance(r, dict) or not isinstance(r.get("source"), str):
+            raise MifOpError("%s is {source, name, location, rotation, scale, collection} with source an object's name, got "
+                             "%r. %s" % (where, r, tail))
+        unknown = sorted(set(r) - _PLACEMENT_KEYS)
+        if unknown:
+            raise MifOpError("%s has no %s - its keys are %s. %s"
+                             % (where, ", ".join(unknown), ", ".join(sorted(_PLACEMENT_KEYS)), tail))
+        src = bpy.data.objects.get(r["source"])
+        if src is None:
+            raise MifOpError("%s: no object named '%s'. %s" % (where, r["source"], tail))
+        name = r.get("name")
+        if name is not None:
+            if not isinstance(name, str) or not name.strip():
+                raise MifOpError("%s.name is a non-empty name, got %r. %s" % (where, name, tail))
+            if name in seen:
+                raise MifOpError("%s and placements[%d] are both named '%s'. %s" % (where, seen[name], name, tail))
+            seen[name] = i
+        try:
+            loc = _vec3(r, "location", (0, 0, 0)) if r.get("location") is not None else None
+            rot = _vec3(r, "rotation", (0, 0, 0)) if r.get("rotation") is not None else None
+            sc = r.get("scale")
+            if isinstance(sc, (int, float)) and not isinstance(sc, bool):
+                sc = finite_floats([sc] * 3, "scale")
+            elif sc is not None:
+                sc = _vec3(r, "scale", (1, 1, 1))
+        except MifOpError as exc:
+            raise MifOpError("%s: %s. %s" % (where, str(exc).rstrip("."), tail))
+        if sc is not None and any(s == 0.0 for s in sc):
+            raise MifOpError("%s.scale %s has a 0, which flattens the copy. %s" % (where, rnd(sc), tail))
+        home = r.get("collection")
+        if home is not None:
+            coll = bpy.data.collections.get(home) if isinstance(home, str) else None
+            coll = coll or (top if home == top.name else None)
+            if coll is None:
+                raise MifOpError("%s: no collection named %r - create_collection makes one. %s" % (where, home, tail))
+            home = coll
+        rows.append({"src": src, "name": name, "location": loc, "rotation": rot, "scale": sc, "home": home})
+    return rows
+
+
+def _place_copy(r, linked, children, target, visible, made):
+    """One placement row's copy (and its children's), linked to its collections and set to its world transform. Returns
+    ([(source, copy, name asked for)], the largest difference between the matrix asked for and the one it has)."""
+    from mathutils import Euler, Matrix   # noqa: PLC0415
+    src = r["src"]
+    new, asked = copy_object(src, linked, r["name"])
+    made.append(new)
+    pairs, stack = [(src, new, asked)], [(src, new)]
+    while children and stack:
+        p_src, p_new = stack.pop()
+        for child in p_src.children:
+            c_new, c_asked = copy_object(child, linked)
+            made.append(c_new)
+            c_new.parent = p_new
+            c_new.matrix_parent_inverse = child.matrix_parent_inverse.copy()
+            pairs.append((child, c_new, c_asked))
+            stack.append((child, c_new))
+    home = r["home"] or target
+    for s, n, _a in pairs:
+        for coll in ([home] if home is not None else list(s.users_collection) or [bpy.context.scene.collection]):
+            coll.objects.link(n)
+        if visible:
+            n.hide_render = n.hide_viewport = False
+            try:
+                n.hide_set(False)
+            except RuntimeError:
+                pass
+    # from the basis chain, not matrix_world (stale in a viewport-hidden collection, as duplicate_object's offset says)
+    old_l, old_r, old_s = _world_from_basis(src).decompose()
+    want = Matrix.LocRotScale(r["location"] if r["location"] is not None else old_l,
+                              Euler(r["rotation"], "XYZ") if r["rotation"] is not None else old_r,
+                              r["scale"] if r["scale"] is not None else old_s)
+    if new.parent is not None:
+        new.matrix_basis = (_world_from_basis(new.parent) @ new.matrix_parent_inverse).inverted_safe() @ want
+    else:
+        new.matrix_basis = want
+    got = _world_from_basis(new)
+    return pairs, max(abs(got[i][j] - want[i][j]) for i in range(3) for j in range(4))
+
+
+def _duplicate_placements(params):
+    """duplicate_object placements: a copy per row at its own world transform. FOUND 2026-12-11 stocking a shop interior: the
+    op took one placement per call and object_array makes regular patterns only, so a layout file of a few hundred pieces
+    went through run_python."""
+    tail = "NOTHING was created."
+    beside = sorted(k for k in ("objects", "object", "name", "names", "suffix", "offset", "rotation", "scale", "hide")
+                    if params.get(k) is not None)
+    if beside:
+        raise MifOpError("placements gives each copy its source, name and transform - leave out %s. %s"
+                         % (", ".join(beside), tail))
+    mode = params.get("results")
+    if mode is not None and mode not in _DUPLICATE_RESULTS:
+        raise MifOpError("results is 'names', 'errors' or 'full', not %r. %s" % (mode, tail))
+    linked = take_bool(params, "linked", default=True)
+    children = take_bool(params, "includeChildren", default=False)
+    visible = take_bool(params, "visible", default=False)
+    target = None
+    coll_name = take(params, "collection", kind=str)
+    if coll_name is not None:
+        target = bpy.data.collections.get(coll_name)
+        if target is None and coll_name == bpy.context.scene.collection.name:
+            target = bpy.context.scene.collection
+        if target is None:
+            raise MifOpError("no collection named '%s' - create_collection makes one. %s" % (coll_name, tail))
+    rows = _placement_rows(params, tail)
+    made, done, worst = [], [], 0.0
+    try:
+        for r in rows:
+            pairs, off = _place_copy(r, linked, children, target, visible, made)
+            worst = max(worst, off)
+            done.append(pairs)
+    except Exception as exc:
+        datas = list({o.data.as_pointer(): o.data for o in made if o.data is not None}.values())
+        remove_objects(made)
+        for data in datas:
+            if not linked and data.users == 0:
+                holder = _data_collection(data)
+                if holder is not None:
+                    holder.remove(data)
+        raise MifOpError("copy %d of %d failed (%s: %s); the copies made before it were taken away again. %s"
+                         % (len(done) + 1, len(rows), type(exc).__name__, exc, tail)) from exc
+    bpy.context.view_layer.update()
+    copies = []
+    for pairs in done:
+        src, new, asked = pairs[0]
+        row = copy_row(src, new, asked, linked)
+        _dup_hidden_row(row, src, new)
+        if len(pairs) > 1:
+            row["children"] = [copy_row(s, n, a, linked) for s, n, a in pairs[1:]]
+        copies.append(row)
+    per_source = {}
+    for r in rows:
+        per_source[r["src"].name] = per_source.get(r["src"].name, 0) + 1
+    out = _duplicate_rows(copies, mode)
+    out.update({"count": len(made), "placed": len(rows), "linked": linked, "perSource": per_source,
+                "collection": target.name if target is not None else None, "materialsShared": True,
+                # the largest difference between a world matrix asked for and the one the copy has
+                "worstTransformError": round(worst, 6)})
+    if worst > 1e-3:
+        out["warnings"] = ["a copy's world transform differs from its row by up to %g - under a parent with a non-uniform "
+                           "scale a rotated copy can not hold it exactly" % worst]
+    shown = bpy.context.view_layer.objects
+    outside = [o.name for o in made if o.name not in shown]
+    if outside:
+        out["notInViewLayer"] = outside[:50]
+        out["notInViewLayerCount"] = len(outside)
+    return out
+
+
 def op_duplicate_object(params):
     """Duplicate objects under new names: a full copy (its own mesh) or a linked one (the same mesh, as Alt+D).
 
@@ -7268,14 +7473,24 @@ def op_duplicate_object(params):
     a linked duplicate is for. Materials are shared either way (Blender's own default), and so is any action.
     collection puts every copy there; by default each copy goes into its source's collections. offset (meters, world
     space, [x,y,z]) moves each top-level copy, rotation (radians, not degrees, [x,y,z], as transform_object) turns it
-    about its own origin and scale multiplies its scale. includeChildren copies each object's children too, parented to the copies. hide
+    about its own origin and scale multiplies its scale. includeChildren copies each object's children too, parented to the copies.
+    keepParent (default true) leaves each top-level copy under its source's parent; false takes it out of there and keeps
+    its place in the world. lodGroups in the reply names copies that sit under a LodGroup Empty (their export joins that group's file). hide
     'original' or 'copy' hides that one in the view layer and the render (a kept backup). A copy keeps its source's
     hidden state; each row's hidden says it, and visible true shows every copy in the viewport and the render. Every name and target is
     checked before anything is made. results (1.5.6) is how much of each copy the reply reads back: full (every copy's
     row), errors (only rows with a note: a suffixed name, a kept hide_render) or names (no rows); names lists the copies'
     names in every mode, and the default is full up to ten copies and names above.
+
+    placements: a layout in one call, instead of objects: one copy per row {source, name, location [x, y, z] (meters),
+    rotation [x, y, z] (radians, XYZ), scale (a number or [x, y, z]), collection}, each value ABSOLUTE in the world (not
+    an offset) and the source's own where left out. The copies are linked (they share the source's mesh) unless linked is
+    false. placementsFile reads the rows from a .json file (a list, or {placements: [...]}). collection, linked,
+    includeChildren, visible and results apply to all of them. Every row is checked before the first copy is made.
     """
     reject_unknown(params, _DUPLICATE_KEYS, "duplicate_object")
+    if params.get("placements") is not None or params.get("placementsFile") is not None:
+        return _duplicate_placements(params)
     results_mode = params.get("results")
     if results_mode is not None and results_mode not in _DUPLICATE_RESULTS:
         raise MifOpError("results is 'names', 'errors' or 'full', not %r. NOTHING was changed." % (results_mode,))
@@ -7307,6 +7522,7 @@ def op_duplicate_object(params):
             raise MifOpError("names gives two copies the same name. %s" % tail)
     linked = take_bool(params, "linked", default=False)
     include_children = take_bool(params, "includeChildren", default=False)
+    keep_parent = take_bool(params, "keepParent", default=True)
     hide = take(params, "hide", kind=str)
     if hide is not None and hide.lower() not in ("original", "copy"):
         raise MifOpError("hide must be 'original' or 'copy' (got %r). %s" % (hide, tail))
@@ -7353,6 +7569,12 @@ def op_duplicate_object(params):
     for i, src in enumerate(sources):
         wanted = new_names[i] if new_names is not None else (src.name + suffix if suffix is not None else None)
         new, asked = copy_object(src, linked, wanted)
+        if not keep_parent and new.parent is not None:
+            # from the basis chain, not matrix_world, which is stale in a hidden collection (see offset below)
+            place = _world_from_basis(new) if new.parent_type == "OBJECT" else src.matrix_world.copy()
+            new.parent = None
+            new.matrix_parent_inverse.identity()
+            new.matrix_basis = place
         made.append(new)
         homes = [target] if target is not None else (list(src.users_collection) or [bpy.context.scene.collection])
         for home in homes:
@@ -7427,6 +7649,7 @@ def op_duplicate_object(params):
         "linked": linked,
         "collection": target.name if target is not None else None,
         "materialsShared": True,
+        **_lod_membership(made),
     })
     if hide is not None:
         hidden = [r["name"] if hide.lower() == "copy" else r["source"] for r in copies]

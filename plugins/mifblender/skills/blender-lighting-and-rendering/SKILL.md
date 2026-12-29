@@ -82,8 +82,10 @@ Call any of them with `mif_call('<tool>', {...})`, or find more with `find_tools
 - `bl_world_info`: What the Blender world actually IS
 - `bl_world_sky_texture`: Light the Blender world with a Sky Texture of this build's sky types, its sun ...
 
-### Blender: Render Offload (`blender_offload`, 2 tools)
+### Blender: Render Offload (`blender_offload`, 4 tools)
 
+- `bl_fidelity_pass`: One round of matching a Blender model to its reference pictures
+- `bl_long_job`: Work for minutes or hours in rounds that are each saved
 - `bl_render_offload`: Render the saved Blender scene's frames in chunks, each here or on a render ...
 - `bl_render_seats`: Probe the render seats in the person's seat config over SSH
 
@@ -112,8 +114,8 @@ Call any of them with `mif_call('<tool>', {...})`, or find more with `find_tools
 - `bl_render_batch`: Render a set of Blender cameras and frames in one call, a file each, tiled into ...
 - `bl_render_info`: Everything that decides what a Blender render will look like
 - `bl_render_pixel_probe`: Why is a pixel of a Blender render dark
-- `bl_render_status`: How far an out-of-process render has actually got, measured on disk rather than ...
-- `bl_render_still`: Render the current frame to a file
+- `bl_render_status`: Poll a background render
+- `bl_render_still`: Render the current frame to a file. background true renders a copy of the ...
 - `bl_render_viewport`: A Blender playblast
 - `bl_set_clip`: Set a Blender movie clip's lens
 - `bl_set_color_management`: View transform, look, exposure and gamma

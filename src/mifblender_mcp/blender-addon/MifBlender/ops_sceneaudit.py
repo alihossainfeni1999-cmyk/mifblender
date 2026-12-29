@@ -33,6 +33,7 @@ import bmesh
 import bpy
 from mathutils import Matrix, Vector
 
+from .ops_common import own_layers
 from .ops_common import (MifOpError, _is_identity, drawn_instances, finite_float, finite_floats, get_object, reject_unknown,
                          require_editable, rotation_is_identity, take, take_bool, take_float, take_int)
 from .ops_constraint import _target_missing
@@ -1174,7 +1175,7 @@ def _copy_into(src, linked, colls, name):
     """One copy of `src` (its own data unless linked), linked into `colls`."""
     dup = src.copy()
     if src.data is not None and not linked:
-        dup.data = src.data.copy()
+        dup.data = own_layers(src.data.copy())
     if name:
         dup.name = name
     for c in colls:

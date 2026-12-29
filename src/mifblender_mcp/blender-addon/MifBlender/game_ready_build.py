@@ -131,21 +131,29 @@ def finish(endpoint, before, response):
 
 def op_set_game_ready_on_build(params):
     """Turn the closing step on or off for this Blender session; with it on, every build op runs recipe_game_ready on its
-    new meshes before it replies. Changes no scene data."""
-    reject_unknown(params, {"enabled", "target"}, "set_game_ready_on_build")
+    new meshes before it replies. check (bool) turns the one-line `check` of each touched mesh (mesh_check.py) off or on
+    for the session; it is on at start. Changes no scene data."""
+    from . import mesh_check                                         # noqa: PLC0415
+    reject_unknown(params, {"enabled", "target", "check"}, "set_game_ready_on_build")
+    check = take(params, "check", default=None)
+    if check is not None and not isinstance(check, bool):
+        raise MifOpError("check must be true or false, got %r." % (check,))
     enabled = take(params, "enabled", default=None)
     if enabled is not None and not isinstance(enabled, bool):
         raise MifOpError("enabled must be true or false, got %r." % (enabled,))
     target = take(params, "target", default=None)
     if target is not None and (not isinstance(target, str) or not target.strip()):
         raise MifOpError("target must be a non-empty engine name (the one recipe_game_ready's target takes), or omitted.")
+    if check is not None:
+        mesh_check.STATE["on"] = check
     if enabled is None and target is None:
-        return {"ok": True, "enabled": STATE["on"], "target": STATE["target"], "changed": False}
+        return {"ok": True, "enabled": STATE["on"], "target": STATE["target"], "check": mesh_check.STATE["on"],
+                "changed": check is not None}
     if enabled is not None:
         STATE["on"] = enabled
     if target is not None:
         STATE["target"] = target.strip()
-    return {"ok": True, "enabled": STATE["on"], "target": STATE["target"], "changed": True,
+    return {"ok": True, "enabled": STATE["on"], "target": STATE["target"], "check": mesh_check.STATE["on"], "changed": True,
             "note": "applies to the next build op in this Blender session; it is not saved in the file"}
 
 

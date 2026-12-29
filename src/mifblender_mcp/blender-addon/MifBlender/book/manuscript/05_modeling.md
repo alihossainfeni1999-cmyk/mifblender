@@ -213,6 +213,10 @@ The selection and mesh operation suites have a passing record on every tested bu
 - `bl_convert_object` from text or a curve to a mesh says whether the result is closed (`boundaryEdges`, `nonManifoldEdges`, `closed`), and from 1.5.6 `weld` (true for 0.0001, or a distance) merges a letter's caps to its walls.
 - `bl_inset_faces` refuses an inset that folds a face over itself unless `allow_folds` is true. `bl_bisect_plane` fills a non-convex cap by triangulating inside its outline (`nonConvexCaps`).
 
+**Read the check that comes back.** From 1.5.8 every call that changes a mesh answers with `check`, one short row for each mesh it touched: closed or not, open and non-manifold edges, shells, volume and size. A hole that a cut opened shows there, on the call that made it, and not three steps later in a render. A batch is checked once, at its end.
+
+**Name faces once, the same way everywhere.** `bl_separate_mesh`, `bl_remove_interior_faces`, `bl_mesh_crossing_report` and `bl_set_mesh_vertices` take faces as indices, as `{ranges: [[start, end]]}` with the end not included, or as `{materials: [...]}`. They also take the `faceRanges` a join replied with, plus `part`, so a joined part comes back out by name.
+
 ## The game-ready check
 
 Before an agent tells you a mesh is done, it runs `bl_mesh_quality` with the game-ready switch on, on every mesh it built. The check answers with reasons, and most reasons name their fix.
@@ -364,6 +368,10 @@ A full tree is also a budget lesson. Cut to two levels of branching and 4,000 le
 
 `bl_road_report` judges all of it by cited thresholds: the step and gap at both seams of a join (at most 5 mm), each corner's radius, and sight distance round the inside of every corner, with the sight line cast against the wall, guardrail and tire hulls. `bl_coplanar_overlaps` now groups pairs by their span along the normal and judges them at every corner of the overlap, because a decal layer 2 cm over a banked road read as 224 overlaps.
 
+**The same thing in ten sizes.** From 1.5.8 `bl_batch` takes `variants`, a list of value sets, and runs its ops once for each. A parameter written `{width}` takes that set's value. Each variant lands in its own collection and answers one row, with its mesh check, the files it wrote and its error. One that fails takes its own objects back, and the others go on.
+
+**Rivets, bolts and beads.** `bl_fasteners` (1.5.8) sets them evenly along a ring, a line or an edge loop, each seated on the surface and turned to it, as one object, joined into the mesh, or on a detail copy for a normal bake.
+
 ## Geometry along a path
 
 Rails, fences, cable runs and rows of posts follow a path. MifBlender's mesh-editing tools work on existing topology, not on a path. When a path-following build goes through the script tool, `run_python`, the math is on whoever writes the script. Two mistakes are worth avoiding by default:
@@ -464,6 +472,8 @@ Before this, the side solve was run with only its elevation pinned and came back
 - **The chin is loops across the jaw.** A few loops across the lower jaw, below the mouth rings, let the chin move down and forward without dragging the lower lip.
 
 Pass `bl_retopo_edge_flow` a whole ring, not a single vertex, to set it onto the surface. Read `bl_retopo_ring_report`'s loop ends before shaping: a pole or a triangle at the mouth corner breaks the ring.
+
+**Fewer loops on one side.** `bl_retopo_redirect` (1.5.8) takes two edge loops out on one side of a strip, all in quads: 3 faces across become 1, 4 become 2, 5 become 3. With `mode: "MOVE_POLE"` it moves a pole one loop, off a bend. UVs, weights and materials are kept.
 
 **A wave in a band, and a strip that missed its edge.** Two repairs that used to be hand-written vertex moves (1.5.7). `bl_smooth_vertices` with `along` (`horizontal`, an axis or `[x, y, z]`) averages each vertex only with its neighbors on the edge loop that runs in that plane, so a wave along a collar band goes and the bead across it keeps its profile. A plain smooth strong enough to take the wave out flattens the bead too. `keep_boundary: "group"` holds the rim of the chosen region on a closed mesh. `bl_snap_to_surface` with `mode: "LOOP"` moves a piping or a trim onto an edge loop, `target_loop`, of another mesh or the same one. Each cross-section moves whole, without turning, and `maxGap` and `sectionsPastLoopEnd` say how well it sits.
 

@@ -45,6 +45,7 @@ import os
 import time
 
 from . import cap
+from .ops_common import own_layers
 from .ops_common import MifOpError, finite_int, take_bool
 
 INLINE = 200
@@ -117,6 +118,8 @@ def shown_cap(request, plan_spec=None):
     two ~25k-character replies for one 132-vertex move). The totals and the summary stay exact; list_previews pages the rest.
     An op whose spec gives `inline` lists that many by default (purge_orphans 20, 2026-12-11: a preview of 130 orphans
     was ~10k tokens for a decision a count by type answers)."""
+    if isinstance(request, dict) and request.get("summary") is True:
+        return 0                                   # summary:true: counts only (purge_orphans, 2026-12-25)
     v = request.get("maxReported") if isinstance(request, dict) else None
     if isinstance(v, int) and not isinstance(v, bool) and v >= 0:
         return min(INLINE, v)
@@ -698,7 +701,7 @@ def scratch_run(obj, fn, request, keys):
     scene = bpy.context.scene
     ids0, sel, frame = _ids(), selection_snapshot(), scene.frame_current
     scratch = obj.copy()
-    scratch.data = obj.data.copy()
+    scratch.data = own_layers(obj.data.copy())
     scratch.name = SCRATCH
     scene.collection.objects.link(scratch)
     bpy.context.view_layer.update()
@@ -822,7 +825,7 @@ def capture_mesh(plan):
     commit's body runs. The copy has no user until a rollback remaps the object back onto it; release_mesh removes it."""
     import bpy
     obj = bpy.data.objects[plan["target"]]
-    return {"object": obj.name, "mesh": obj.data.copy(), "meshName": obj.data.name,
+    return {"object": obj.name, "mesh": own_layers(obj.data.copy()), "meshName": obj.data.name,
             "groups": [g.name for g in obj.vertex_groups],
             "modifiers": [_modifier_state(m) for m in obj.modifiers]}
 

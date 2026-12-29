@@ -345,6 +345,36 @@ def clean_agent(value):
 PYTHON_OPS = ("run_python",)           # the ops a typed-vs-Python count calls Python; every other op is typed
 
 
+def parse_since(value, now=None):
+    """call_log's since: a number of seconds back, or a UTC time as the rows print it (2026-12-25T14:03:00Z, the fraction
+    and the Z optional). Answers the iso text to compare rows with, or None when it is neither."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        if not (value == value and 0 <= value < 1e10):
+            return None
+        return iso((time.time() if now is None else now) - float(value))
+    if not isinstance(value, str):
+        return None
+    if value.strip().replace(".", "", 1).isdigit() and len(value.strip()) < 10:
+        return parse_since(float(value), now)
+    text = value.strip().rstrip("Zz").replace(" ", "T")
+    for fmt in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M", "%Y-%m-%d"):
+        try:
+            head, dot, frac = text.partition(".")
+            time.strptime(head, fmt)
+        except ValueError:
+            continue
+        full = {"%Y-%m-%dT%H:%M": head + ":00", "%Y-%m-%d": head + "T00:00:00"}.get(fmt, head)
+        return full + "." + ((frac if dot and frac.isdigit() else "") + "000")[:3] + "Z"
+    return None
+
+
+def keep_call(row, agent=None, since=None):
+    """Whether a row passes call_log's agent (the caller's name, case ignored) and since (parse_since's text) filters."""
+    if agent is not None and str(row.get("agent") or "").lower() != agent.lower():
+        return False
+    return since is None or str(row.get("t") or "") >= since
+
+
 def summarize_calls(calls, sessions, pid):
     """call_log's summary (1.5.6, spec L12879): one Blender session's typed calls against its run_python calls.
 
@@ -367,7 +397,18 @@ def summarize_calls(calls, sessions, pid):
             "failed": sum(1 for c in mine if c.get("ended") and c.get("ok") is False),
             "unfinished": sum(1 for c in mine if not c.get("ended")),
             "inBatch": sum(1 for c in mine if c.get("batch") is not None),
+            "byAgent": _by_agent(mine),
             "byOp": dict(sorted(by_op.items(), key=lambda kv: (-kv[1], str(kv[0]))))}
+
+
+def _by_agent(calls):
+    """{caller: {calls, runPython}}, a caller that sent no name under "(not named)"."""
+    out = {}
+    for c in calls:
+        row = out.setdefault(c.get("agent") or "(not named)", {"calls": 0, "runPython": 0})
+        row["calls"] += 1
+        row["runPython"] += c.get("op") in PYTHON_OPS
+    return out
 
 
 def call_start(ep, params, batch=None, index=None, agent=None):

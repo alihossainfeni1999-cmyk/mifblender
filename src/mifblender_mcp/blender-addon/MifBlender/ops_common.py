@@ -1179,6 +1179,30 @@ def move_modifier_first(obj, mod, tail):
 PROJECT_ROOT_OVERRIDE = None
 
 
+def _write_root_args():
+    """The project and scratch folders write_roots measures against, for the check and for ping's list of them."""
+    blend = bpy.data.filepath or ""
+    project = PROJECT_ROOT_OVERRIDE if PROJECT_ROOT_OVERRIDE is not None else (os.path.dirname(blend) if blend else None)
+    return {"project": project, "scratch": [tempfile.gettempdir(), getattr(bpy.app, "tempdir", "") or ""]}
+
+
+def write_folders(output_folder=None):
+    """Where a tool may write now (write_roots.describe), and with output_folder whether that folder is one of them:
+    checked {folder, allowed, exists, refused?}. Reads only: nothing is created."""
+    from . import write_roots
+    args = _write_root_args()
+    out = write_roots.describe(**args)
+    if output_folder is not None:
+        full = os.path.abspath(bpy.path.abspath(os.path.expanduser(output_folder)))
+        no = write_roots.check(os.path.join(full, "file"), **args)
+        out["checked"] = {"folder": full, "allowed": no is None, "exists": os.path.isdir(full)}
+        if no is not None:
+            out["checked"]["refused"] = (
+                "a file saved, rendered or exported there will be refused. Tell the user now: add %s to \"folders\" in "
+                "%s, or work under one of the folders above" % (full.replace("\\", "/"), out["setting"]))
+    return out
+
+
 def refuse_outside_write_roots(path, verb="written"):
     """Raise MifOpError when `path` is outside the folders a tool may write to (write_roots.py, a byte copy of the MCP
     server's mif_write_roots.py - the one rule every backend applies; Mifsopo, 2026-11-22, S13 "Confine writes").
@@ -1188,10 +1212,7 @@ def refuse_outside_write_roots(path, verb="written"):
     lists in ~/.mifbridge/write_roots.json. Every op that writes a caller's path reaches this through check_output_path
     or check_writable_dir. run_python is its own gate."""
     from . import write_roots
-    blend = bpy.data.filepath or ""
-    project = PROJECT_ROOT_OVERRIDE if PROJECT_ROOT_OVERRIDE is not None else (os.path.dirname(blend) if blend else None)
-    refused = write_roots.check(path, project=project,
-                                scratch=[tempfile.gettempdir(), getattr(bpy.app, "tempdir", "") or ""])
+    refused = write_roots.check(path, **_write_root_args())
     if refused:
         err = MifOpError(refused["error"].replace("Nothing was written.", "NOTHING was %s." % verb))
         err.payload = {k: refused[k] for k in ("refusedRule", "target", "writeRoots", "setting")}   # server merges it
@@ -1488,7 +1509,7 @@ def read_through_edit_mode(op, params):
     mesh, obj_name, mesh_name = obj.data, obj.name, obj.data.name
     twin = twin_mesh = None
     try:
-        twin_mesh = mesh.copy()
+        twin_mesh = own_layers(mesh.copy())
         twin = obj.copy()
         twin.data = twin_mesh
         obj.name, mesh.name = "mif_edit_open", "mif_edit_open"
@@ -1509,6 +1530,25 @@ def read_through_edit_mode(op, params):
                          % (obj_name, obj.name, obj.mode))
     out["readInEditMode"] = True
     return out
+
+
+def near_names(name, present, limit=6):
+    """The present names nearest to one that is not there: those holding it or held by it, then those sharing its first
+    letters (three or more), the longest shared run first - never the head of the whole list, which a wanted name can be
+    past the end of."""
+    low = name.lower()
+    scored = []
+    for other in present:
+        o = other.lower()
+        run = 0
+        for a, b in zip(low, o):
+            if a != b:
+                break
+            run += 1
+        inside = low in o or (len(o) > 2 and o in low)
+        if inside or run >= 3:
+            scored.append((not inside, -run, abs(len(o) - len(low)), other))
+    return [s[3] for s in sorted(scored)[:limit]]
 
 
 def get_object(name, want_mesh=False):
@@ -1748,6 +1788,127 @@ def instances_note(obj, what, depsgraph=None):
     return ("'%s' also draws %d instance(s) - Geometry Nodes instances, particles or instancing - which are not part of "
             "its evaluated mesh, so they are missing from %s (measured on every build). A Realize Instances node at "
             "the end of a Geometry Nodes tree makes them geometry." % (obj.name, n, what))
+
+
+FACE_SELECTION_SHAPES = ("a list of face indices, {ranges: [[start, end], ...]} or {start, end} (end is not included, as "
+                         "join_objects faceRanges gives them), {faceRanges: <a join reply's>, part: \"Name\"}, a "
+                         "select_faces reply, or {materials: [\"Name\"]}")
+
+
+def face_selection(raw, obj, key, tail="NOTHING was changed."):
+    """The face indices of obj's mesh a caller named, sorted and unique, in any of FACE_SELECTION_SHAPES - or a list of
+    those shapes, joined. One reader for every op that takes a set of faces, so what a join answers goes back in as it is."""
+    me = obj.data
+    n = len(me.polygons)
+
+    def bad(why):
+        raise MifOpError("%s is %s; %s. %s" % (key, FACE_SELECTION_SHAPES, why, tail))
+
+    def whole(v):
+        return isinstance(v, int) and not isinstance(v, bool)
+
+    def runs(rows):
+        out = []
+        if not isinstance(rows, (list, tuple)) or not rows:
+            bad("ranges is a non-empty list of [start, end]")
+        for r in rows:
+            if not isinstance(r, (list, tuple)) or len(r) != 2 or not all(whole(v) for v in r) or not r[0] < r[1]:
+                bad("got the range %r" % (r,))
+            if r[0] < 0 or r[1] > n:
+                raise MifOpError("%s has the range %s and '%s' has %d faces (0 to %d, end %d at most). %s"
+                                 % (key, list(r), obj.name, n, n - 1, n, tail))
+            out.extend(range(r[0], r[1]))
+        return out
+
+    def one(v):
+        if isinstance(v, dict):
+            if v.get("materials") is not None:
+                names = v["materials"]
+                names = [names] if isinstance(names, str) else names
+                if not isinstance(names, (list, tuple)) or not names or not all(isinstance(m, str) for m in names):
+                    bad("materials is a list of material names")
+                slots = {i: s.material.name for i, s in enumerate(obj.material_slots) if s.material}
+                missing = [m for m in names if m not in slots.values()]
+                if missing:
+                    raise MifOpError("%s names materials '%s' does not have: %s (it has %s). %s"
+                                     % (key, obj.name, ", ".join(missing), ", ".join(slots.values()) or "none", tail))
+                want = {i for i, m in slots.items() if m in names}
+                last = max(len(obj.material_slots) - 1, 0)
+                return [p.index for p in me.polygons if min(p.material_index, last) in want]
+            rows = v.get("faceRanges")
+            if rows is not None:
+                part = v.get("part")
+                part = [part] if isinstance(part, str) else part
+                if not isinstance(rows, (list, tuple)) or not all(isinstance(r, dict) and "ranges" in r for r in rows):
+                    bad("faceRanges is the list join_objects replies")
+                have = [r.get("object") for r in rows]
+                if not part or not isinstance(part, (list, tuple)) or not all(p in have for p in part):
+                    bad("part names which of the joined parts to take, one of %s; got %r"
+                        % (", ".join(str(h) for h in have[:20]), v.get("part")))
+                return [i for r in rows if r.get("object") in part for i in runs(r["ranges"])]
+            if v.get("ranges") is not None:
+                return runs(v["ranges"])
+            if v.get("start") is not None or v.get("end") is not None:
+                return runs([[v.get("start"), v.get("end")]])
+            if v.get("indices") is None:
+                bad("got an object with the keys %s" % ", ".join(sorted(map(str, v))[:12]))
+            if (v.get("indicesReturned") is not None and v.get("matched") is not None
+                    and v["indicesReturned"] < v["matched"]):
+                raise MifOpError("that select_faces reply is truncated - it matched %s faces and listed %s. Raise its "
+                                 "limit, or pass the indices. %s" % (v["matched"], v["indicesReturned"], tail))
+            v = v["indices"]
+        if not isinstance(v, (list, tuple)) or not v:
+            bad("got %r" % (v if not isinstance(v, (list, tuple)) else "an empty list",))
+        if all(isinstance(x, dict) for x in v):
+            return [i for x in v for i in one(x)]
+        wrong = [i for i in v if not whole(i) or not 0 <= i < n]
+        if wrong:
+            raise MifOpError("%s %s are not face indices of '%s' (it has %d). %s" % (key, wrong[:10], obj.name, n, tail))
+        return list(v)
+    return sorted(set(one(raw)))
+
+
+def own_layers(mesh):
+    """`mesh`, a copy just made, with layers of its own. Any other datablock comes back as it is.
+
+    ON BLENDER 3.6 A COPY IS NOT A COPY (found 2026-12-14; measured 2026-12-25). Mesh.copy, object.duplicate and
+    meshes.new_from_object hand over the original's buffers, and a write through RNA to a UV map, an attribute, a colour
+    attribute, a selection or even a position changes both meshes: a rollback copy then holds the change it was made to
+    undo. 4.0.2, 4.1.1, 4.2.17 and 5.2.1 give the writer its own buffer. A trip through bmesh separated every layer on
+    3.6.23; transform, validate and flip_normals each left some shared."""
+    if tuple(bpy.app.version) >= (4, 0, 0) or not isinstance(mesh, bpy.types.Mesh):
+        return mesh
+    import bmesh                                             # noqa: PLC0415
+    bm = bmesh.new()
+    try:
+        bm.from_mesh(mesh)
+        bm.to_mesh(mesh)
+    finally:
+        bm.free()
+    return mesh
+
+
+def loose_part_labels(vert_count, edges):
+    """A number per vertex, 0 up, that the vertices joined by edges share: numpy, so a million edges take about a second.
+    edges is an (E, 2) array."""
+    import numpy as np                                       # noqa: PLC0415
+    lab = np.arange(vert_count, dtype=np.int64)
+    a, b = edges[:, 0].astype(np.int64), edges[:, 1].astype(np.int64)
+    while len(a):
+        la, lb = lab[a], lab[b]
+        apart = la != lb
+        if not apart.any():
+            break
+        a, b, la, lb = a[apart], b[apart], la[apart], lb[apart]
+        hi, lo = np.maximum(la, lb), np.minimum(la, lb)
+        order = np.lexsort((-lo, hi))                        # the smallest partner is written last, so it stays
+        lab[hi[order]] = lo[order]
+        while True:
+            up = lab[lab]
+            if (up == lab).all():
+                break
+            lab = up
+    return np.unique(lab, return_inverse=True)[1].reshape(-1)
 
 
 def mesh_counts(obj):

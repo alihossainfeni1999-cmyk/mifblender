@@ -42,6 +42,7 @@ import re
 import bpy
 from mathutils import Vector
 
+from .ops_common import own_layers
 from .ops_common import (remove_objects, MifOpError, simulation_guard, finite_floats, get_object, reject_unknown, require_editable, rnd,
                          selection_restore, selection_snapshot, take, take_bool, take_float, take_int,
                          write_rna_property)
@@ -1295,7 +1296,7 @@ def op_generate_rigify_rig(params):
         backup_obj = None
         if existing is not None and backup:
             backup_obj = existing.copy()
-            backup_obj.data = existing.data.copy()
+            backup_obj.data = own_layers(existing.data.copy())
             backup_obj.name = existing.name + "_backup"
             for c in existing.users_collection:
                 c.objects.link(backup_obj)

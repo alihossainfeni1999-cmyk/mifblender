@@ -25,6 +25,7 @@ import math
 import bmesh
 import bpy
 
+from .ops_common import own_layers
 from .ops_common import (MifOpError, finite_float, finite_floats, finite_int, get_object, reject_unknown, require_editable,
                          select_only, selection_restore, selection_snapshot, shared_data_note, take, take_bool,
                          take_float, take_int)
@@ -1598,7 +1599,7 @@ def op_uv_relax(params):
 # GPU offscreen, so this draws in numpy and saves through an image datablock it removes again - it runs the same in a
 # background Blender, with no window and no GPU.
 
-_UVL_KEYS = ("object", "file", "layer", "size", "fillColor", "lineColor", "background", "overwrite")
+_UVL_KEYS = ("object", "file", "layer", "size", "fillColor", "lineColor", "background", "image", "overwrite")
 
 
 def _rgba(raw, key, default):
@@ -1666,13 +1667,17 @@ def _raster_triangles(cov, tri):
 
 def op_export_uv_layout(params):
     """A mesh's UV layout written as a PNG: faces filled, edges drawn, over a transparent or colored background - with
-    the fill measured.
+    the fill measured. Or as a layered .psd to paint in: the texture (or an empty Paint layer) with the layout above it.
 
     params:
       object (str, required)   a MESH
-      file (str, required)     a .png path (replaced by default, and said; overwrite false refuses)
+      file (str, required)     a .png or .psd path (replaced by default, and said; overwrite false refuses)
       layer (str)              the UV layer (default: the active one)
       size (int | [w, h])      pixels, default 1024, 16 to 8192 a side
+      image (str)              .psd only: a loaded image to put under the layout as the layer Texture; size is then the
+                               image's own. Without it the layer is an empty one named Paint. Hide or delete the layer
+                               "UV layout" before the painted file goes back through material_from_maps, which refuses
+                               a .psd that still shows it.
       fillColor / lineColor / background ([r, g, b(, a)] 0-1)   defaults: a half-clear gray fill, white lines, clear
     """
     import os
@@ -1683,8 +1688,19 @@ def op_export_uv_layout(params):
     obj = get_object(take(params, "object", "name", required=True, kind=str), want_mesh=True)
     mesh = obj.data
     raw = take(params, "file", "filepath", "path", required=True, kind=str)
-    if not str(raw).lower().endswith(".png"):
-        raise MifOpError("file is a .png path, got %r. %s" % (raw, tail))
+    layered = str(raw).lower().endswith(".psd")
+    if not layered and not str(raw).lower().endswith(".png"):
+        raise MifOpError("file is a .png path, or .psd for layers, got %r. %s" % (raw, tail))
+    under = None
+    if params.get("image") is not None:
+        if not layered:
+            raise MifOpError("image goes under the layout in a .psd; a .png holds the layout alone. %s" % tail)
+        under = bpy.data.images.get(str(params["image"]))
+        if under is None or not under.has_data and not under.size[0]:
+            raise MifOpError("no loaded image named %r. %s" % (params["image"], tail))
+        if params.get("size") is not None:
+            raise MifOpError("with image the document is that image's size, %dx%d; drop size. %s"
+                             % (under.size[0], under.size[1], tail))
     if not mesh.uv_layers:
         raise MifOpError("'%s' has no UV layer - bl_uv_unwrap makes one. %s" % (obj.name, tail))
     lname = take(params, "layer", "uvLayer", default=None, kind=str)
@@ -1692,7 +1708,7 @@ def op_export_uv_layout(params):
     if layer is None:
         raise MifOpError("'%s' has no UV layer %r (it has %s). %s"
                          % (obj.name, lname, ", ".join(u.name for u in mesh.uv_layers), tail))
-    size = params.get("size", 1024)
+    size = params.get("size", 1024) if under is None else list(under.size)
     if isinstance(size, (int, float)) and not isinstance(size, bool):
         size = [size, size]
     if not isinstance(size, (list, tuple)) or len(size) != 2:
@@ -1756,15 +1772,40 @@ def op_export_uv_layout(params):
     pic[:] = bg
     pic[cov] = fill
     pic[lines] = line
-    img = bpy.data.images.new("MifUVLayout", w, h, alpha=True)
     before = file_before(path)
-    try:
-        img.pixels.foreach_set(pic.ravel())
-        img.filepath_raw = path
-        img.file_format = "PNG"
-        img.save()
-    finally:
-        bpy.data.images.remove(img)
+    doc = None
+    if layered:
+        from . import psd                                # noqa: PLC0415
+        def to_bytes(p):
+            return np.rint(np.clip(p, 0.0, 1.0) * 255.0).astype(np.uint8)[::-1]        # Blender's first row is the bottom
+        if under is None:
+            low = ("Paint", np.zeros((h, w, 4), dtype=np.uint8), True)
+        else:
+            px = np.empty(w * h * under.channels, dtype=np.float32)
+            under.pixels.foreach_get(px)
+            px = px.reshape(h, w, under.channels)
+            full = np.ones((h, w, 4), dtype=np.float32)
+            if under.channels >= 3:
+                full[:, :, :min(4, under.channels)] = px[:, :, :4]
+            else:
+                full[:, :, :3] = px[:, :, :1]
+            if under.is_float and under.colorspace_settings.name != "Non-Color":
+                c = np.clip(full[:, :, :3], 0.0, 1.0)     # a float image holds linear light; the document is sRGB
+                full[:, :, :3] = np.where(c <= 0.0031308, c * 12.92, 1.055 * np.power(c, 1 / 2.4) - 0.055)
+            low = ("Texture", to_bytes(full), True)
+        psd.write(path, w, h, [low, (psd.UV_LAYER, to_bytes(pic), True)])
+        doc = psd.read_layers(path)
+        if [doc["width"], doc["height"]] != [w, h] or len(doc["layers"]) != 2:
+            raise MifOpError("the .psd did not read back as written: %s" % doc)
+    else:
+        img = bpy.data.images.new("MifUVLayout", w, h, alpha=True)
+        try:
+            img.pixels.foreach_set(pic.ravel())
+            img.filepath_raw = path
+            img.file_format = "PNG"
+            img.save()
+        finally:
+            bpy.data.images.remove(img)
     d = tri_uv[:, 1:] - tri_uv[:, :1]
     area = float(np.abs(d[:, 0, 0] * d[:, 1, 1] - d[:, 0, 1] * d[:, 1, 0]).sum() / 2.0) if nt else 0.0
     outside = int(((uv < 0) | (uv > 1)).any(axis=1).sum())
@@ -1777,6 +1818,10 @@ def op_export_uv_layout(params):
            "bytes": os.path.getsize(path) if os.path.isfile(path) else 0,
            "note": ("uvArea adds every face's UV area, so faces stacked on each other count twice and overlapShare "
                     "is roughly how much of it is stacked; a face outside the 0-1 square is not drawn.")}
+    if doc:
+        out["layers"] = [{"name": x["name"], "visible": x["visible"]} for x in reversed(doc["layers"])]
+        out["next"] = ("paint on '%s', hide or delete '%s', save, and give the .psd (or a flat copy) to "
+                       "material_from_maps" % (doc["layers"][0]["name"], doc["layers"][1]["name"]))
     out.update(replaced_fields(before))
     return out
 
@@ -1869,7 +1914,7 @@ def op_unwrap_organic(params):
     layer = take(params, "uvLayer", default=None, kind=str)
     smart = None
     if compare:
-        me2 = obj.data.copy()
+        me2 = own_layers(obj.data.copy())
         tmp = bpy.data.objects.new(obj.name + "_smart_probe", me2)
         for col in obj.users_collection:
             col.objects.link(tmp)

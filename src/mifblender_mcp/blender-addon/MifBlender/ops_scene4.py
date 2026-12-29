@@ -47,6 +47,7 @@ import bpy
 from mathutils import Matrix, Vector
 
 from . import drawcheck
+from .ops_common import own_layers
 from .ops_common import (MifOpError, check_output_path, finite_floats, get_object, refuse_override_data,
                          reject_unknown, require_editable, rnd, take, take_bool, take_float, take_int)
 from .ops_sceneaudit import _axes, _move_world, _object_list, world_bounds
@@ -459,14 +460,14 @@ def op_mirror_object(params):
         if copy:
             ob = o.copy()
             if o.data is not None and o.type in ("MESH", "CURVE"):
-                ob.data = o.data.copy()
+                ob.data = own_layers(o.data.copy())
             ob.name = item["name"]
             for c in (o.users_collection or [bpy.context.scene.collection]):
                 c.objects.link(ob)
         else:
             ob = o
             if o.type in ("MESH", "CURVE") and o.data.users > 1:
-                ob.data = o.data.copy()
+                ob.data = own_layers(o.data.copy())
                 single = True
         if ob.type in ("MESH", "CURVE"):
             fm = _flip(k)

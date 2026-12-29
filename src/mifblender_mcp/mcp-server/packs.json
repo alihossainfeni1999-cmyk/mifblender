@@ -39,7 +39,6 @@
    "tools": [
     "bl_add_collection_instance",
     "bl_append_from_file",
-    "bl_artifact_inventory",
     "bl_batch",
     "bl_batch_rename",
     "bl_book",
@@ -203,7 +202,6 @@
     "bl_list_modifiers",
     "bl_mesh_distance",
     "bl_mesh_stats",
-    "bl_remove_mesh_attributes",
     "bl_remove_modifier",
     "bl_separate_mesh",
     "bl_set_curve",
@@ -390,7 +388,6 @@
     "bl_channel_pack_image",
     "bl_create_image",
     "bl_create_material",
-    "bl_create_texture",
     "bl_create_udim_image",
     "bl_derive_image_map",
     "bl_describe_material",
@@ -514,6 +511,7 @@
     "bl_compositor_recipe",
     "bl_create_node_group",
     "bl_create_point_cloud",
+    "bl_create_texture",
     "bl_group_nodes",
     "bl_inspect_node_output",
     "bl_link_group_nodes",
@@ -530,7 +528,8 @@
     "bl_set_mesh_vertices",
     "bl_set_node_property",
     "bl_spin_mesh",
-    "bl_spray_text_art"
+    "bl_spray_text_art",
+    "bl_wood_material"
    ],
    "requires": [
     "blender_core"
@@ -1443,6 +1442,8 @@
    "description": "Render a saved scene's frames in chunks here or on the person's own render seats over SSH, routed by measured free memory and the render lock: seats probed for their Blender version and load, the copy packed and checked, every frame checked and copied back.",
    "backend": "blender",
    "tools": [
+    "bl_fidelity_pass",
+    "bl_long_job",
     "bl_render_offload",
     "bl_render_seats"
    ],
@@ -1480,6 +1481,7 @@
     "bl_beautify_faces",
     "bl_bevel_vertices",
     "bl_collision_cap",
+    "bl_fasteners",
     "bl_hard_surface_detail",
     "bl_island_ids_attribute",
     "bl_loft_strip_on_surface",
@@ -1489,6 +1491,8 @@
     "bl_modifier_cost",
     "bl_poke_faces",
     "bl_randomize_vertices",
+    "bl_remove_mesh_attributes",
+    "bl_retopo_redirect",
     "bl_retopo_regions",
     "bl_rotate_edges",
     "bl_slide_vertices"
@@ -1678,11 +1682,12 @@
   },
   "blender_scene_tools": {
    "title": "Blender: Scene Tools & Audits",
-   "description": "Select objects by rule, align or space them by their bounds and drop them onto a floor or a mesh; snap them to a grid, stand them on a surface, mirror them across a plane without negative scale, keep their visual transform; rescale a whole scene; link, move and order collections; set the editor's snapping and tool settings; audit a whole scene before an export: totals, dependencies and dangling references, colliding names, data that does nothing, mirrored, stretched or sheared scales, and pivots, rotations and parent inverses an exporter writes.",
+   "description": "Select objects by rule, align or space them by their bounds and drop them onto a floor or a mesh; snap them to a grid, stand them on a surface, mirror them across a plane without negative scale, keep their visual transform; rescale a whole scene; link, move and order collections; set the editor's snapping and tool settings; audit a whole scene before an export: totals, dependencies and dangling references, colliding names, data that does nothing, mirrored, stretched or sheared scales, pivots, rotations and parent inverses an exporter writes, and doors, stairs, handrails, ramps and headroom against a building rule table.",
    "backend": "blender",
    "tools": [
     "bl_apply_visual_transform",
     "bl_audit_placement",
+    "bl_building_rules_check",
     "bl_link_collection",
     "bl_map_review_marks",
     "bl_mirror_object",
@@ -2171,6 +2176,7 @@
    "tools": [
     "bl_action_json",
     "bl_anim_clip_split",
+    "bl_coplanar_overlaps",
     "bl_gltf_validate",
     "bl_io_roundtrip_check",
     "bl_layout_json",
@@ -2282,6 +2288,7 @@
    "backend": "blender",
    "tools": [
     "bl_collision_hull_check",
+    "bl_kit_audit",
     "bl_lod_chain_report",
     "bl_modifier_order_audit"
    ],
@@ -2316,6 +2323,7 @@
    "backend": "blender",
    "tools": [
     "bl_addon_conflict_check",
+    "bl_artifact_inventory",
     "bl_capture_views",
     "bl_edit_mask",
     "bl_list_addons",
@@ -2907,7 +2915,6 @@
     "bl_bake_texture_set",
     "bl_bake_vertex_animation",
     "bl_bone_hit_targets",
-    "bl_coplanar_overlaps",
     "bl_export_actions",
     "bl_export_camera",
     "bl_export_groom",
@@ -2919,7 +2926,6 @@
     "bl_game_ready_on_build",
     "bl_hair_to_cards",
     "bl_heightmap_from_mesh",
-    "bl_kit_audit",
     "bl_kit_preview",
     "bl_material_from_maps",
     "bl_mesh_from_heightmap",

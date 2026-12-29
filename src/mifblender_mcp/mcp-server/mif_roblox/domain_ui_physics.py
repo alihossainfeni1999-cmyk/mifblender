@@ -12,9 +12,12 @@ way every other tool does. This module reaches tools.py lazily (_T()), never at 
 
 NEVER RAISE: every failure is {"ok": False, ...}.
 """
+import csv
 import functools
 import math
+import os
 import re
+import tempfile
 import time
 import uuid
 from typing import Any
@@ -870,6 +873,7 @@ def _glyph_audit(elements):
                 e.setdefault("missingGlyphs", []).append({"char": ch, "codepoint": "U+%04X" % ord(ch), "draws": how,
                                                           "family": fk[0]})
     return {"ok": True, "pairsChecked": len(verdict), "fonts": len(fonts), "missing": missing_total, "shots": shots,
+            "window": win.info(),
             "rule": "a character is missing when its one-character label draws no ink (blank) or draws its font's "
                     "U+10FFFD box (RB1600)"}
 
@@ -1222,6 +1226,151 @@ def _entry_id(e):
     return (e.get("Key") or "", e.get("Source") or "", e.get("Context") or "")
 
 
+def _table_entries(tparts):
+    got = _call(tparts, "GetEntries")
+    if not got.get("ok"):
+        return None, dict(got, ok=False, error="the table's entries did not read: %s" % got.get("error"))
+    have = got.get("value")
+    if isinstance(have, dict):
+        items = have.get("items")
+        if have.get("truncated") or (isinstance(items, list) and have.get("total", len(items)) != len(items)):
+            return None, _no("GetEntries returned only part of the table, read the complete table before continuing")
+        have = items
+    if not isinstance(have, list) or not all(isinstance(e, dict) for e in have):
+        return None, _no("GetEntries returned no readable entry list, check the table in Studio")
+    return have, None
+
+
+_CSV_FIELDS = _ENTRY_KEYS[:4]
+
+
+def _csv_index(entries):
+    """Compare omitted optional fields as empty cells. A blank translation and a missing one share a CSV cell."""
+    index = {}
+    for i, e in enumerate(entries, 1):
+        vals = e.get("Values", {})
+        if vals == []:
+            vals = {}
+        if (set(e) - set(_ENTRY_KEYS) or not all(isinstance(e.get(k, ""), str) for k in _CSV_FIELDS)
+                or not isinstance(vals, dict) or not all(isinstance(k, str) and isinstance(v, str)
+                                                        for k, v in vals.items())):
+            raise ValueError("check table entry %d, its fields cannot be written as localization CSV" % i)
+        key = _entry_id(e)
+        if key in index or not (key[0] or key[1]):
+            raise ValueError("check table entry %d, give it a Key or Source and a unique Key, Source, Context" % i)
+        row = {k: e.get(k, "") for k in _CSV_FIELDS}
+        row["Values"] = {k: v for k, v in vals.items() if v}
+        index[key] = row
+    return index
+
+
+def _read_localization_csv(path):
+    rows = {}
+    with open(path, encoding="utf-8-sig", newline="") as fh:
+        reader = csv.reader(fh, strict=True)
+        line = 1
+        try:
+            header = next(reader, [])
+            locales = header[4:]
+            if ([k.lower() for k in header[:4]] != [k.lower() for k in _CSV_FIELDS]
+                    or len({loc.lower() for loc in locales}) != len(locales)
+                    or any(not re.fullmatch(r"[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*", loc) for loc in locales)):
+                raise ValueError("CSV line 1: use Key,Source,Context,Example followed by distinct locale ids")
+            while True:
+                line = reader.line_num + 1
+                cells = next(reader, None)
+                if cells is None:
+                    break
+                if not cells:
+                    continue
+                if len(cells) != len(header):
+                    raise ValueError("CSV line %d: expected %d columns, found %d" % (line, len(header), len(cells)))
+                row = dict(zip(_CSV_FIELDS, cells))
+                key = _entry_id(row)
+                if not (key[0] or key[1]):
+                    raise ValueError("CSV line %d: give the entry a Key or Source" % line)
+                if key in rows:
+                    raise ValueError("CSV line %d: remove the duplicate Key, Source, Context" % line)
+                row["Values"] = {loc: v for loc, v in zip(locales, cells[4:]) if v}
+                rows[key] = row
+        except (csv.Error, UnicodeError) as exc:
+            raise ValueError("CSV line %d: check the quotes and UTF-8 encoding (%s)" % (line, exc)) from exc
+    if not rows:
+        raise ValueError("the CSV has no entries, add a row below the header")
+    return locales, rows
+
+
+def _localization_csv(options, have):
+    """Return the report and, only for an import that needs a write, the complete replacement list."""
+    before = _csv_index(have)
+    if "export" in options:
+        path = options["export"]
+        overwrite = options.get("overwrite", False)
+        exists = _no("%s already exists. Set csv.overwrite true to replace it" % path, refusedRule="exists")
+        if not overwrite and os.path.lexists(path):
+            return exists, None
+        if not before:
+            raise ValueError("the table has no entries to export, add an entry first")
+        locales = sorted({loc for e in have for loc in (e.get("Values") or {})})
+        folder = os.path.dirname(os.path.abspath(path))
+        tmp = None
+        try:
+            with tempfile.NamedTemporaryFile("w", dir=folder, suffix=".csv", encoding="utf-8-sig",
+                                             newline="", delete=False) as fh:
+                tmp = fh.name
+                writer = csv.writer(fh)
+                writer.writerow(list(_CSV_FIELDS) + locales)
+                for e in before.values():
+                    writer.writerow([e[k] for k in _CSV_FIELDS] + [e["Values"].get(loc, "") for loc in locales])
+            if _read_localization_csv(tmp) != (locales, before):
+                raise ValueError("the exported file did not read back as written, check %s" % path)
+            if not overwrite:
+                # A file may have arrived while the export was being checked.
+                try:
+                    with open(path, "xb"):
+                        pass
+                except FileExistsError:
+                    return exists, None
+            try:
+                os.replace(tmp, path)
+            except OSError:
+                if not overwrite:
+                    os.unlink(path)
+                raise
+            tmp = None
+        finally:
+            if tmp is not None:
+                os.unlink(tmp)
+        return {"ok": True, "verified": True, "file": path, "count": len(before), "locales": locales}, None
+
+    path = options["import"]
+    locales, incoming = _read_localization_csv(path)
+    dry, delete = options.get("dry_run", True), options.get("allow_delete", False)
+    added, changed, removed, kept = [], [], [], []
+    after = dict(before)
+    for key, row in incoming.items():
+        old = before.get(key)
+        if old is None:
+            added.append(row)
+        else:
+            # A file for one language has no say over the other languages.
+            row["Values"].update({k: v for k, v in old["Values"].items() if k not in locales})
+            if old != row:
+                changed.append({"before": old, "after": row})
+        after[key] = row
+    for key, old in before.items():
+        if key not in incoming:
+            if delete:
+                removed.append(after.pop(key))
+            else:
+                kept.append(old)
+    out = {"file": path, "dryRun": dry, "allowDelete": delete, "locales": locales, "added": added,
+           "changed": changed, "removed": removed, "kept": kept, "count": len(after)}
+    if dry or before == after:
+        return dict(out, ok=True, written=False), None
+    return out, list(after.values())
+
+
 # The strings a game shows, for rbx_localization scan (spec "Extend rbx_localization: find the strings a game shows,
 # report the untranslated"): every TextLabel and TextButton's Text in a saved place (save_audit's text classes) and every
 # string literal a script assigns to a .Text; a .Text built from pieces ("Coins: " .. n) is listed as joined, since a
@@ -1237,7 +1386,9 @@ def shown_strings(sources):
         where = ".".join(s["path"]) if isinstance(s.get("path"), list) else str(s.get("path"))
         if "text" in s:
             if (s.get("text") or "").strip():
-                shown.append({"text": s["text"], "where": where, "from": s.get("className")})
+                # Keep names containing dots intact when the preview reads this box from Studio.
+                path = _join(s["path"]) if isinstance(s.get("path"), list) else where
+                shown.append({"text": s["text"], "where": path, "from": s.get("className")})
             continue
         for n, ln in enumerate((s.get("source") or "").split("\n"), 1):
             m = _SHOWN_TEXT.search(ln)
@@ -1254,12 +1405,59 @@ def shown_strings(sources):
     return shown, joined
 
 
+def _translation_preview(todo):
+    """Read each box once, even when several locales or table contexts use its source."""
+    from mif_roblox import domain_loc as L
+    paths = [V.split_path(s["where"]) for s, _translations in todo if s["from"] != "script"]
+    rows, route = L._text_rows(paths, rich=True)
+    if rows is None:
+        why = route.get("error") if isinstance(route, dict) else None
+        rows = [{"error": why or "open the saved GUI in Studio and try again"}] * len(paths)
+    boxes = iter(rows)
+    overflow, unmeasured, fits = [], [], 0
+    for s, translations in todo:
+        vals, why = {}, None
+        if s["from"] == "script":
+            why = "a script literal has no known text box, check the GUI element it sets"
+        else:
+            box = next(boxes)
+            vals = box.get("values") or {}
+            if box.get("error"):
+                why = box["error"]
+            elif V.decode(vals.get("Text")) != s["text"]:
+                why = "Studio's Text differs from the saved GUI, open the same place and save it again"
+        for loc, entry, text in translations:
+            item = {"path": s["where"], "source": s["text"], "locale": loc, "text": text,
+                    "key": entry.get("Key", ""), "context": entry.get("Context", "")}
+            if why:
+                item.update(state="unmeasured", why=why)
+            else:
+                item.update(L._measure_text(vals, text, translated=True))
+            if item["state"] == "overflow":
+                overflow.append(item)
+            elif item["state"] == "fits":
+                fits += 1
+            else:
+                unmeasured.append(item)
+    measured = fits + len(overflow)
+    out = {"ok": measured > 0 and not overflow and not unmeasured, "measured": measured, "fits": fits,
+           "overflow": sorted(overflow, key=lambda x: -x["over"]), "unmeasured": unmeasured}
+    if overflow or unmeasured:
+        out["error"] = "%d translation(s) overflow, %d could not be measured" % (len(overflow), len(unmeasured))
+    elif not measured:
+        out["error"] = "no translation to measure, supply translations for the scanned strings and locales"
+    return out
+
+
 def _scan(scan, entries, tparts):
     """rbx_localization scan: the shown strings against the table's entries, per locale. -> answer."""
     from mif_roblox import domain_logic as DL
     from mif_roblox import save_audit as SA
-    if not isinstance(scan, dict) or set(scan) - {"file", "folder", "locales"}:
-        return _no("scan is {file (a saved place) or folder (.lua/.luau files), locales?}")
+    if not isinstance(scan, dict) or set(scan) - {"file", "folder", "locales", "preview"}:
+        return _no("scan is {file (a saved place) or folder (.lua/.luau files), locales?, preview?}")
+    preview = scan.get("preview", False)
+    if not isinstance(preview, bool):
+        return _no("scan.preview is true or false")
     locales = scan.get("locales")
     if locales is not None and not (isinstance(locales, list) and all(isinstance(x, str) and x for x in locales)):
         return _no("scan.locales is a list of locale ids (fr, de, pt-br ...)")
@@ -1280,11 +1478,9 @@ def _scan(scan, entries, tparts):
     else:
         return _no("scan needs file (a saved place: its GUI text and scripts) or folder (scripts)")
     if entries is None:
-        got = _call(tparts, "GetEntries")
-        if not got.get("ok"):
-            return dict(got, ok=False, error="the table's entries did not read: %s" % got.get("error"))
-        have = got.get("value")
-        entries = have.get("items") if isinstance(have, dict) else (have or [])
+        entries, err = _table_entries(tparts)
+        if err:
+            return err
         table_from = "studio"
     else:
         table_from = "entries"
@@ -1303,15 +1499,25 @@ def _scan(scan, entries, tparts):
     if not shown:
         return dict(out, ok=False, error="no shown string was found in %d sources: nothing scanned is not clean"
                     % len(sources))
-    missing, gaps = [], {loc: [] for loc in locales}
+    missing, gaps, todo = [], {loc: [] for loc in locales}, []
     for s in shown:
         rows = by_source.get(s["text"])
         if not rows:
             missing.append(s)
             continue
+        translations = []
         for loc in locales:
-            if not any((r.get("Values") or {}).get(loc) for r in rows):
+            values = [(r, (r.get("Values") or {}).get(loc)) for r in rows]
+            if not any(text for _, text in values):
                 gaps[loc].append(s["text"])
+            elif preview:
+                for row, text in values:
+                    if text:
+                        if not isinstance(text, str):
+                            return _no("give a text translation for %r in %s" % (s["text"], loc))
+                        translations.append((loc, row, text))
+        if translations:
+            todo.append((s, translations))
     gaps = {k: sorted(set(v)) for k, v in gaps.items() if v}
     out.update(missing=missing, gaps=gaps, ok=not missing and not gaps and not joined)
     if not out["ok"]:
@@ -1320,37 +1526,72 @@ def _scan(scan, entries, tparts):
             if missing else "",
             "untranslated in %s" % ", ".join("%s (%d)" % (k, len(v)) for k, v in sorted(gaps.items())) if gaps else "",
             "%d .Text joined from pieces (not translatable in order)" % len(joined) if joined else "") if x)
+    if preview:
+        out["cannotSee"].pop()
+        report = _translation_preview(todo)
+        out["preview"] = report
+        if not report["ok"]:
+            out["ok"] = False
+            out["error"] = "; ".join(x for x in (out.get("error"), report["error"]) if x)
     return out
 
 
 @_tool
 def rbx_localization(table: Any, entries: list = None, source_locale: str = None, set_value: dict = None,
-                     create: bool = True, scan: dict = None) -> dict:
-    "Roblox Studio: a LocalizationTable's entries. table is its path; with create it is made there when missing. entries [{Key?, Source, Context?, Example?, Values: {localeId: text}}] replace the table's (LocalizationTable:SetEntries); set_value {key, source, context, locale, text} sets one translation (SetEntryValue); source_locale sets SourceLocaleId. Read back: GetEntries holds every entry and value sent, matched by Key, Source and Context. With nothing to write it reads the entries. With scan {file (a saved place) or folder (scripts), locales?} it writes nothing and finds the strings the game shows - every TextLabel and TextButton Text in the file and every string literal a script assigns to .Text - against the table's entries (read from Studio, or entries given in its place): missing lists a shown string the table lacks, gaps the ones untranslated per locale (locales, else every locale the table holds), joined a .Text built from pieces, which a translation cannot reorder; ok false on any, and a scan that finds no shown string fails."
+                     create: bool = True, scan: dict = None, csv: dict = None) -> dict:
+    "Roblox Studio: read and write a LocalizationTable, find the strings a game shows that lack a translation, preview their fit, and exchange the table as CSV."
     cat, err = _cat()
     if err:
         return err
     tparts, err = _parts(table, "table")
     if err:
         return err
+    if csv is not None:
+        if any(x is not None for x in (scan, entries, source_locale, set_value)):
+            return _no("give csv alone with table and optional create")
+        if isinstance(csv, dict) and "import" in csv and "overwrite" in csv:
+            return _no("csv.overwrite is for export only, remove it from the import")
+        if not isinstance(csv, dict) or not (
+                "export" in csv and not set(csv) - {"export", "overwrite"} or
+                "import" in csv and not set(csv) - {"import", "dry_run", "allow_delete"}):
+            return _no("csv is {export: file, overwrite?: false} or {import: file, dry_run?: true, allow_delete?: false}")
+        path = csv.get("export", csv.get("import"))
+        if not isinstance(path, str) or not path.strip():
+            return _no("give a CSV file path as a non-empty string")
+        for k in ("overwrite", "dry_run", "allow_delete"):
+            if k in csv and not isinstance(csv[k], bool):
+                return _no("csv.%s is true or false" % k)
     if scan is not None:
         if source_locale is not None or set_value is not None:
             return _no("scan reads only: give it alone, or with entries standing in for the table's")
         return dict(_scan(scan, entries, tparts), table=_join(tparts))
     out = {"table": _join(tparts)}
-    if not _exists(tparts):
-        if not create:
+    cls, err = _class_of(tparts)
+    if err:
+        if err.get("refusedRule") != "not-found":
+            return err
+        if not create or csv is not None and "export" in csv:
             return _no("no LocalizationTable at %s" % _join(tparts), refusedRule="not-found")
+    elif cls != "LocalizationTable":
+        return _no("%s is a %s" % (_join(tparts), cls), refusedRule="wrong-class")
+    if csv is not None:
+        have = []
+        if not err:
+            have, failure = _table_entries(tparts)
+            if failure:
+                return failure
+        try:
+            report, entries = _localization_csv(csv, have)
+        except (OSError, ValueError) as exc:
+            return _no("check the localization CSV %s: %s" % (path, exc))
+        out.update(report)
+        if entries is None:
+            return out
+    if err:
         mk = _T().rbx_create("LocalizationTable", tparts[:-1], name=tparts[-1])
         if not mk.get("ok"):
             return dict(mk, step="create")
         out["created"] = True
-    else:
-        cls, err = _class_of(tparts)
-        if err:
-            return err
-        if cls != "LocalizationTable":
-            return _no("%s is a %s" % (_join(tparts), cls), refusedRule="wrong-class")
     if source_locale is not None:
         r = _T().rbx_set_props(tparts, {"SourceLocaleId": source_locale})
         out["sourceLocale"] = {"ok": r.get("ok"), "after": (r.get("after") or {}).get("SourceLocaleId"), "error": r.get("error")}
@@ -1380,12 +1621,20 @@ def rbx_localization(table: Any, entries: list = None, source_locale: str = None
         if not r.get("ok"):
             return dict(out, ok=False, step="SetEntryValue", error=r.get("error"))
         want.append({"Key": sv[0], "Source": sv[1], "Context": sv[2], "Values": {sv[3]: sv[4]}})
-    got = _call(tparts, "GetEntries")
-    if not got.get("ok"):
-        return dict(out, ok=False, error=got.get("error"))
-    have = got.get("value")
-    have = have.get("items") if isinstance(have, dict) else (have or [])
+    have, err = _table_entries(tparts)
+    if err:
+        return dict(out, ok=False, error=err.get("error"))
     out.update(entries=have, count=len(have))
+    if csv is not None:
+        # Also check removals and cleared cells, which checking only the values sent would miss.
+        try:
+            same = _csv_index(have) == _csv_index(want)
+        except ValueError as exc:
+            return dict(out, ok=False, verified=False, error=str(exc))
+        if not same:
+            return dict(out, ok=False, verified=False,
+                        error="Studio's entries differ from the import plan, check the returned entries before retrying")
+        return dict(out, ok=True, verified=True, written=True)
     if not want:
         return dict(out, ok=True)
     index = {_entry_id(e): e for e in have if isinstance(e, dict)}

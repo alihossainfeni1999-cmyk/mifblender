@@ -275,11 +275,28 @@ def bind_server(port, handler):
         raise
 
 
+def no_plugin_error(port, hold, held=""):
+    return ("no Studio plugin has polled this daemon (port %d) in the last %d s: Studio is "
+            "closed, the MifBridge plugin is not installed, Connect was not pressed, "
+            "localhost was not allowed, or the plugin is older than 0.17.24 and dials "
+            "127.0.0.1, which Studio now refuses (copy it again, restart Studio).%s"
+            % (port, int(hold + GRACE), held))
+
+
 def pid_alive(pid):
-    """True while pid is a running process (GetExitCodeProcess STILL_ACTIVE). True when it cannot be told (not Windows,
-    no access): then the poll timeout decides, as before."""
-    if os.name != "nt" or not pid:
+    """True while pid runs. When access is denied or the pid is unknown, the poll timeout decides."""
+    if not pid:
         return True
+    if os.name != "nt":
+        here = os.path.dirname(SERVER_PY)      # daemon.py also runs directly
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        import mif_childproc
+        try:
+            pid = int(pid)
+        except (TypeError, ValueError):
+            return True
+        return pid > 0 and mif_childproc.posix_image(pid, unknown="?") is not None
     try:
         import ctypes
         k = ctypes.windll.kernel32
@@ -784,11 +801,7 @@ class Daemon:
                         if why else "")
                 return 200, {"ok": False, "ran": False, "retryable": True, "editorState": "noPlugin",
                              "waitedSeconds": waited, "pluginExpected": why,
-                             "error": "no Studio plugin has polled this daemon (port %d) in the last %d s: Studio is "
-                                      "closed, the MifBridge plugin is not installed, Connect was not pressed, "
-                                      "localhost was not allowed, or the plugin is older than 0.17.24 and dials "
-                                      "127.0.0.1, which Studio now refuses (copy it again, restart Studio).%s"
-                                      % (self.port, int(self.hold + GRACE), held)}
+                             "error": no_plugin_error(self.port, self.hold, held)}
             timeout = max(float(timeout) - waited, 1.0)
         if op == "set_mode":
             # The daemon is the gate: it hands the plugin this session's id and the person's policy, read now. The plugin

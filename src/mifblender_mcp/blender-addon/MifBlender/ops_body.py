@@ -29,6 +29,7 @@ import bpy
 import numpy as np
 from mathutils import Matrix
 
+from .ops_common import own_layers
 from .ops_common import (set_data_colorspace, MifOpError, finite_float, finite_floats, get_object, reject_unknown, rnd, take, take_bool, take_float,
                          take_int)
 
@@ -1334,7 +1335,7 @@ def op_build_body(params):
             mod.use_limit_surface = True
         dg = bpy.context.evaluated_depsgraph_get()
         ev = obj.evaluated_get(dg)
-        new_me = bpy.data.meshes.new_from_object(ev, preserve_all_data_layers=True, depsgraph=dg)
+        new_me = own_layers(bpy.data.meshes.new_from_object(ev, preserve_all_data_layers=True, depsgraph=dg))
         old = obj.data
         obj.modifiers.remove(mod)
         new_me.name = old.name
@@ -1550,7 +1551,7 @@ def preset_bone_rows(lm):
 # References: NASA RP-1024 (1978), male: hand length 7.5 in, digit III interphalangeal joint breadth 0.7 in +- 0.05, digit I 0.9 in;
 # Shirato et al. 2017, J Phys Ther Sci (18 men): end joint breadth about 15.5 mm at hand length 181 mm.
 _RH_KEYS = {"object", "armature", "normalMap", "relief", "normalGreen", "sides", "jointSds", "endJointRatio", "shaft", "minScale",
-            "reliefCap", "dryRun"}
+            "reliefCap", "dryRun", "lods"}
 _RH_FINGERS = ("index", "middle", "ring", "pinky")
 _RH_HAND_LEN, _RH_MID, _RH_MID_SD, _RH_THUMB = 7.5 * 2.54, 0.7 * 2.54, 0.05 * 2.54, 0.9 * 2.54
 
@@ -1617,6 +1618,108 @@ def _rh_breadth(P, w, chain, axis, at):
     return float(x.max() - x.min())
 
 
+def _rh_curve(digit, st, use, shaft):
+    """(positions along the digit, scale there): what narrows a digit, the same on every LOD."""
+    if digit == "thumb":
+        return ([0.0, st[1] * 0.5, st[1], (st[1] + 1.0) * 0.5, 1.0],
+                [1.0, (1.0 + use["thumb"]) * 0.5 * shaft ** 0.5, use["thumb"], use["thumb"] * shaft ** 0.5, use["thumb"] * 0.98])
+    return ([0.0, st[1] * 0.5, st[1], (st[1] + st[2]) * 0.5, st[2], (st[2] + 1.0) * 0.5, 1.0],
+            [1.0, use["joint"] * shaft, use["joint"], min(use["joint"], use["end"]) * shaft, use["end"], use["end"] * 0.97, use["end"] * 0.97])
+
+
+def _rh_narrow(P, P0, weight, chain, digit, use, shaft):
+    """Move P's vertices of one digit toward its bones by weight, measured on P0."""
+    t_, c_, st_ = _rh_chain_param(chain, P0)
+    sc = 1.0 - weight * (1.0 - np.interp(t_, *_rh_curve(digit, st_, use, shaft)))
+    act = weight > 0
+    P[act] += (c_[act] + (P0[act] - c_[act]) * sc[act, None]) - P0[act]
+
+
+def _rh_digit_weights(obj, sides):
+    """{side: {digit: weight per vertex}} from the vertex groups, every digit bone's weight summed."""
+    gi = {g.index: g.name for g in obj.vertex_groups}
+    out = {s: {f: np.zeros(len(obj.data.vertices)) for f in _RH_FINGERS + ("thumb",)} for s in sides}
+    for v in obj.data.vertices:
+        for g in v.groups:
+            name = gi.get(g.group, "")
+            digit = name.split("_")[0]
+            if name[-2:-1] == "_" and name[-1:] in out and digit in out[name[-1]] and (
+                    name.startswith(digit + "_0") and (digit != "thumb" or not name.startswith("thumb_01"))):
+                out[name[-1]][digit][v.index] += g.weight
+    return {s: {f: np.clip(w, 0.0, 1.0) for f, w in d.items()} for s, d in out.items()}
+
+
+def _rh_lod_objects(params, obj, arm, bone_names):
+    """The lower LODs to narrow like obj: meshes on the same skeleton at the same place. Raises before anything moves."""
+    names = params.get("lods")
+    if names is None:
+        return []
+    if not (isinstance(names, list) and names and all(isinstance(x, str) for x in names)) or len(set(names)) != len(names):
+        raise MifOpError("lods is a list of the lower LODs' mesh names, each once, got %r. NOTHING was changed." % (names,))
+    out = []
+    for name in names:
+        o = get_object(name)
+        if o == obj or o.type != 'MESH':
+            raise MifOpError("lods names %r, %s. NOTHING was changed." % (
+                name, "the object itself" if o == obj else "a %s, not a mesh" % o.type))
+        if o.data == obj.data or any(o.data == x.data for x in out):
+            raise MifOpError("lods: %r shares its mesh data with another one here. NOTHING was changed." % name)
+        mod = next((m for m in o.modifiers if m.type == 'ARMATURE' and m.object), None)
+        rig = mod.object if mod else (o.parent if o.parent and o.parent.type == 'ARMATURE' else None)
+        if rig is None:
+            raise MifOpError("lods: %r has no armature. NOTHING was changed." % name)
+        theirs = {b.name for b in rig.data.bones}
+        far = [b for b in bone_names if b not in theirs or
+               (rig.matrix_world @ rig.data.bones[b].head_local - arm.matrix_world @ arm.data.bones[b].head_local).length
+               * bpy.context.scene.unit_settings.scale_length > 0.001]
+        if far:
+            raise MifOpError("lods: %r is not on %r's skeleton in the same place (%s). NOTHING was changed."
+                             % (name, obj.name, ", ".join(far[:6])))
+        out.append(o)
+    return out
+
+
+def _rh_refine_lod(o, hands, sides, uses, shaft, scale_cm, dry):
+    """Narrow one lower LOD with the scales found on LOD 0. No relief: its vertices are too few to hold a knuckle."""
+    me = o.data
+    co = np.zeros(len(me.vertices) * 3)
+    me.vertices.foreach_get("co", co)
+    MW = np.array(o.matrix_world)
+    IMW = np.linalg.inv(MW)
+    P0 = (co.reshape(-1, 3) @ MW[:3, :3].T + MW[:3, 3]) * scale_cm
+    P = P0.copy()
+    weights = _rh_digit_weights(o, sides)
+    row = {"object": o.name, "vertices": len(me.vertices), "digits": {}, "notWeighted": []}
+    touched = np.zeros(len(P0), bool)
+    for s in sides:
+        for f, chain in hands[s]["chains"].items():
+            w = weights[s][f]
+            if not (w > 0.0).any():
+                row["notWeighted"].append("%s_%s" % (f, s))
+                continue
+            touched |= w > 0.0
+            _rh_narrow(P, P0, w, chain, f, uses[s], shaft)
+            t_, c_, _st = _rh_chain_param(chain, P0)
+            m = w > 0.5
+            if m.any():                  # the digit's mean distance from its bones: a far LOD has too few vertices for a breadth
+                r0 = float(np.linalg.norm(P0[m] - c_[m], axis=1).mean())
+                r1 = float(np.linalg.norm(P[m] - c_[m], axis=1).mean())
+                row["digits"]["%s_%s" % (f, s)] = {"radiusBeforeCm": round(r0, 3), "radiusAfterCm": round(r1, 3)}
+    moved = np.linalg.norm(P - P0, axis=1)
+    row["movedMaxCm"] = round(float(moved.max()), 3) if len(moved) else 0.0
+    row["outsideDigitsCm"] = round(float(moved[~touched].max()), 4) if (~touched).any() else 0.0
+    if not row["digits"]:
+        row["note"] = "this LOD weights no vertex to a digit (its fingers follow the hand bone), so nothing moved"
+    elif not dry:
+        new = ((P / scale_cm) @ IMW[:3, :3].T + IMW[:3, 3]).ravel()
+        me.vertices.foreach_set("co", new)
+        me.update()
+        back = np.zeros(len(new))
+        me.vertices.foreach_get("co", back)
+        row["maxErrorCm"] = round(float(np.abs(back - new).max()) * scale_cm, 5)
+    return row
+
+
 def op_refine_hands(params):
     """Narrow a skinned body's fingers and thumb against a reference, and push real knuckles in from its own normal map.
 
@@ -1635,6 +1738,9 @@ def op_refine_hands(params):
                               is reported in clamped
       reliefCap (float)       the most relief may move a vertex, cm, default 0.22
       dryRun (bool)           measure and answer, moving nothing
+      lods (list)             the body's lower LODs in this file, by mesh name: each is narrowed by weight with the scales found
+                              on object, without relief (their vertices are too few for it). Not named, a far LOD keeps the
+                              old, thicker fingers and they show as it swaps in, from about 3 m at 60 degrees field of view
 
     Only vertex positions change, and co-located copies along a UV seam move as one. The reply reads back: vertices, faces, UVs and
     weights unchanged (compared), the breadths before and after at each joint, the scales used, how far vertices moved, what moved
@@ -1684,6 +1790,7 @@ def op_refine_hands(params):
     missing = [n for n in names if n not in bones]
     if missing:
         raise MifOpError("%r lacks the MetaHuman hand bones this reads: %s." % (arm.name, ", ".join(missing[:8])))
+    lods = _rh_lod_objects(params, obj, arm, names)
     mesh = obj.data
     n = len(mesh.vertices)
     co0 = np.zeros(n * 3)
@@ -1739,7 +1846,7 @@ def op_refine_hands(params):
         return np.stack([(np.bincount(GROUP, P[:, k]) / cnt)[GROUP] for k in range(3)], axis=1)
 
     P = P0.copy()
-    reply_sides = {}
+    reply_sides, uses = {}, {}
     for s, H in hands.items():
         k = H["length"] / _RH_HAND_LEN
         tt, cp, st = _rh_chain_param(H["chains"]["middle"], P0)
@@ -1756,19 +1863,11 @@ def op_refine_hands(params):
         want = {"joint": target / now_j, "end": target * end_ratio / now_e, "thumb": _RH_THUMB * k / now_t}
         use = {"joint": float(np.clip(want["joint"], min_scale, 1.0)), "end": float(np.clip(want["end"], min_scale, 1.0)),
                "thumb": float(np.clip(want["thumb"], min(min_scale + 0.05, 1.0), 1.0))}
+        uses[s] = use
         before = {}
         for f, c in H["chains"].items():
-            t_, c_, st_ = _rh_chain_param(c, P0)
-            before[f] = [_rh_breadth(P0, H["fw"][f], c, H["spread"], a) for a in st_[1:-1]]
-            if f == "thumb":
-                xs = [0.0, st_[1] * 0.5, st_[1], (st_[1] + 1.0) * 0.5, 1.0]
-                ys = [1.0, (1.0 + use["thumb"]) * 0.5 * shaft ** 0.5, use["thumb"], use["thumb"] * shaft ** 0.5, use["thumb"] * 0.98]
-            else:
-                xs = [0.0, st_[1] * 0.5, st_[1], (st_[1] + st_[2]) * 0.5, st_[2], (st_[2] + 1.0) * 0.5, 1.0]
-                ys = [1.0, use["joint"] * shaft, use["joint"], min(use["joint"], use["end"]) * shaft, use["end"], use["end"] * 0.97, use["end"] * 0.97]
-            sc = 1.0 - H["fw"][f] * (1.0 - np.interp(t_, xs, ys))
-            act = H["fw"][f] > 0
-            P[act] += (c_[act] + (P0[act] - c_[act]) * sc[act, None]) - P0[act]
+            before[f] = [_rh_breadth(P0, H["fw"][f], c, H["spread"], a) for a in _rh_chain_param(c, P0)[2][1:-1]]
+            _rh_narrow(P, P0, H["fw"][f], c, f, use, shaft)
         reply_sides[s] = {"handLengthCm": round(H["length"], 2), "targetMiddleJointCm": round(target, 2), "scales": {a: round(b, 3) for a, b in use.items()},
                           "clamped": [a for a in ("joint", "end") if want[a] < min_scale], "breadthBeforeCm": {f: [round(x, 2) if x else None for x in v] for f, v in before.items()}}
     P = welded(P)
@@ -1838,6 +1937,8 @@ def op_refine_hands(params):
             st_ = _rh_chain_param(c, P0)[2]
             reply_sides[s]["breadthAfterCm"][f] = [round(_rh_breadth(P, H["fw"][f], c, H["spread"], a) or 0.0, 2) for a in st_[1:-1]]
     if dry:
+        if lods:
+            reply["lods"] = [_rh_refine_lod(o, hands, sides, uses, shaft, scale_cm, True) for o in lods]
         return reply
     uvk = None
     if mesh.uv_layers.active:
@@ -1854,7 +1955,11 @@ def op_refine_hands(params):
         mesh.uv_layers.active.data.foreach_get("uv", uv2)
         uv_same = bool(np.array_equal(uv2, uvk))
     reply["readBack"] = {"vertices": len(mesh.vertices), "faces": len(mesh.polygons), "uvsUnchanged": uv_same, "maxErrorCm": round(float(np.abs(back - new.ravel()).max()) * scale_cm, 5)}
-    reply["note"] = "only positions moved. Send it to Unreal with set_skeletal_mesh_vertices(blender_object=...) on a COPY of the body first; LODs above 0 are not changed, so a far LOD still has the old shape."
+    reply["note"] = "only positions moved. Send it to Unreal with set_skeletal_mesh_vertices(blender_object=...) on a COPY of the body first; %s." % (
+        "the LODs in lods were narrowed the same way: send each one too" if lods else
+        "LODs above 0 are not changed, so a far LOD still has the old shape; name their meshes in lods to narrow them too")
+    if lods:
+        reply["lods"] = [_rh_refine_lod(o, hands, sides, uses, shaft, scale_cm, False) for o in lods]
     return reply
 
 

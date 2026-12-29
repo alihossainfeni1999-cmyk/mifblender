@@ -38,6 +38,7 @@ class Provider:
     usd_basis = ""
     modes = ()
     max_image_bytes = 8 * 1024 * 1024
+    local = False             # the service is the person's own server: no key (key_lines 0) and no charge
     synchronous = False       # the result is the submit's own response body
     options = {}              # option name -> (kind, allowed values or (lo, hi) or None, what it does)
     licence = {}              # "free" / "paid" -> block
@@ -136,6 +137,11 @@ class Provider:
     def stages(self, canon):
         """[{stage, credits, what}] - every paid call this request makes, in order."""
         raise NotImplementedError
+
+    def ready(self, canon):
+        """None when a job can be sent now, else why not: asked before the internal notes records anything. A cloud service is
+        not asked (a refused submit says why); a server of the person's own may simply not be running."""
+        return None
 
     # ---- the paid call and the free reads ----------------------------------------------------------------------------
     def headers(self, key):

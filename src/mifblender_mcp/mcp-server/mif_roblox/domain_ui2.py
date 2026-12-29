@@ -1188,7 +1188,7 @@ def _contrast_capture(rows):
         dx, dy = (tl[0], tl[1]) if r.get("_inset") else (0, 0)
         r["_capture"] = capture_contrast(rgba, w, h, [(rect[0] + dx) * k, (rect[1] + dy) * k, rect[2] * k, rect[3] * k])
     return {"ok": True, "file": shot["file"], "width": w, "height": h, "viewport": vps, "scale": round(k, 4),
-            "guiInset": tl, "route": shot.get("route")}
+            "guiInset": tl, "route": shot.get("route"), "window": win.info()}
 
 
 # ================================================================ rbx_ui_perf

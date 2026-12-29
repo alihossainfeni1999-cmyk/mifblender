@@ -12,6 +12,8 @@ Here a process counts only while GetExitCodeProcess answers STILL_ACTIVE.
 import ctypes
 import os
 import re
+from contextlib import contextmanager
+from contextvars import ContextVar
 from ctypes import wintypes
 
 STILL_ACTIVE = 259
@@ -43,9 +45,12 @@ def available():
 # opened once and the handle kept for the life of the process (_DESKS); it also keeps that desktop from being torn down
 # under a window this process still means to read.
 DESKTOP_READOBJECTS, DESKTOP_ENUMERATE, DESKTOP_WRITEOBJECTS = 0x0001, 0x0040, 0x0080
-WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-DESKENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.LPWSTR, wintypes.LPARAM)
+# off Windows ctypes has no WINFUNCTYPE, and this module is imported there too (is it Windows? is answered below, by name)
+_PROTO = getattr(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE)
+WNDENUMPROC = _PROTO(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+DESKENUMPROC = _PROTO(wintypes.BOOL, wintypes.LPWSTR, wintypes.LPARAM)
 _DESKS = {}                          # desktop name -> handle, opened once, never closed
+_SELECTED = ContextVar("window_desktop", default=(None, None))
 
 
 def _desk_user32():
@@ -60,7 +65,34 @@ def _desk_user32():
                                             ctypes.POINTER(wintypes.DWORD)]
     u.OpenDesktopW.restype = wintypes.HANDLE
     u.OpenDesktopW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    u.CloseDesktop.argtypes = [wintypes.HANDLE]
     return u
+
+
+def selected_desktop():
+    """The desktop named for this window operation, or None for the ordinary all-desktop walk."""
+    return _SELECTED.get()[0]
+
+
+@contextmanager
+def window_desktop(name):
+    """Keep the named desktop open through enumeration, reading and posting. Never create a missing desktop.
+    Concurrent probes can be reading different desktops."""
+    if name is None or name == selected_desktop():
+        yield
+        return
+    if not available() or not isinstance(name, str) or not name or "\\" in name or name.lower() == "default":
+        raise OSError("Cannot use hidden desktop %r. Check the launch record and restart the editor" % name)
+    u = _desk_user32()
+    handle = u.OpenDesktopW(name, 0, False, DESKTOP_READOBJECTS | DESKTOP_ENUMERATE | DESKTOP_WRITEOBJECTS)
+    if not handle:
+        raise OSError("Cannot open desktop %r. Check access or restart the editor if the desktop is gone" % name)
+    token = _SELECTED.set((name, handle))
+    try:
+        yield
+    finally:
+        _SELECTED.reset(token)
+        u.CloseDesktop(handle)
 
 
 def other_desktops():
@@ -100,6 +132,12 @@ def top_windows():
         out.append((int(hwnd or 0), int(desk)))
         return True
     proc = WNDENUMPROC(cb)
+    name, handle = _SELECTED.get()
+    if name is not None:
+        # Desk zero is reserved for the caller's ordinary windows. A hidden client must keep its activation.
+        if not u.EnumDesktopWindows(handle, proc, 1):
+            raise OSError("Cannot enumerate desktop %r. Check access and retry the window operation" % name)
+        return [r for r in out if r[0]]
     u.EnumWindows(proc, 0)
     for i, (_name, h) in enumerate(other_desktops(), 1):
         u.EnumDesktopWindows(h, proc, i)
@@ -356,7 +394,8 @@ def close_windows(pid, image=None):
     for hwnd, _desk in top_windows():
         cb(wintypes.HWND(hwnd), 0)
     for h in hits:
-        user32.PostMessageW(h, WM_CLOSE, 0, 0)
+        if not user32.PostMessageW(h, WM_CLOSE, 0, 0):
+            raise OSError("Could not post WM_CLOSE to pid %s. Check window access and retry" % pid)
     return len(hits)
 
 

@@ -1081,6 +1081,184 @@ def op_uv_overlap_report(params):
     return out
 
 
+# ======================================================================= texels covered twice, asked by uv_unwrap
+# FOUND 2026-12-06: a SMART unwrap at a wide angle folded thin shells onto themselves and answered no collapsed and no
+# flipped face, so a texture painted on one blade came out on the blade behind it too. uv_overlap_report clips triangle
+# pairs exactly, in Python, and refuses a big mesh; an unwrap needs an answer that is cheap on every mesh, so this one
+# counts on a pixel grid.
+OVERLAP_GRID = 1024
+OVERLAP_WARN_ABOVE = 8        # texels: one or two at a pinched corner are counted, and are not worth a warning
+_OVERLAP_INSET = 0.02         # pixels a texel centre must lie inside a triangle (see uv_texel_overlap)
+_OVERLAP_MAX_ROWS = 16000000  # pixel rows of all triangles together; a million small triangles make about 3 million
+_OVERLAP_MAX_NAMED = 8000000  # texels walked to name the islands, once per triangle: some 0.4 GB and 2 s at this many
+_OVERLAP_CHUNK = 1000000
+OVERLAP_KEYS = ("overlapTexels", "overlapResolution", "coveredTexels", "overlapShare", "overlapIslands",
+                "islandsOverlapping", "overlapNotMeasured")
+
+
+def overlap_not_measured(why):
+    """The overlap keys of a layout nobody measured: None everywhere and the reason, never a 0."""
+    return dict(dict.fromkeys(OVERLAP_KEYS), overlapNotMeasured=why)
+
+
+def overlap_warning(report, method, repack=None):
+    """uv_unwrap's warning about a report's overlap keys, or None: nothing measured, OVERLAP_WARN_ABOVE texels or fewer,
+    or a repack (its options, or None) that was asked to lay islands over each other."""
+    if (report["overlapTexels"] or 0) <= OVERLAP_WARN_ABOVE:
+        return None
+    if repack and (repack.get("stackIdentical") or repack.get("mergeOverlap")):
+        return None
+    return ("%d of the %d texels the layout covers at %d are under more than one face, in %d island(s) - see "
+            "uvDegenerate.overlapIslands. What is painted or baked on one of those faces shows on the other. %s; "
+            "uv_overlap_report names the faces."
+            % (report["overlapTexels"], report["coveredTexels"], report["overlapResolution"], report["islandsOverlapping"],
+               "A smaller angleLimitDeg cuts a fold apart" if method == "SMART" else "Other seams cut a fold apart"))
+
+
+def _steps(sizes, most):
+    """(first, end) runs over `sizes`, each summing to at most `most`, or holding one item."""
+    import numpy as np
+    ends, s = np.cumsum(sizes), 0
+    while s < len(sizes):
+        e = max(s + 1, int(np.searchsorted(ends, (int(ends[s - 1]) if s else 0) + most, side="right")))
+        yield s, e
+        s = e
+
+
+def _unroll(first, sizes):
+    """(which, first + 0, 1, 2 ...) for each run of `sizes` items."""
+    import numpy as np
+    which = np.repeat(np.arange(len(sizes)), sizes)
+    return which, first[which] + np.arange(len(which)) - np.repeat(np.cumsum(sizes) - sizes, sizes)
+
+
+def _texel_runs(px, grid):
+    """Each triangle's covered texels as runs along the pixel rows: (triangle, first texel, texels). px is (T, 3, 2) in
+    pixels, counter-clockwise. A row's run is solved from the three edges, so a long thin face at an angle costs its
+    own rows and not its bounding box."""
+    import numpy as np
+    step = np.roll(px, -1, axis=1) - px
+    length = np.maximum(np.hypot(step[..., 0], step[..., 1]), 1e-12)
+    nx, ny = -step[..., 1] / length, step[..., 0] / length            # inside: nx x + ny y + d is the distance, in pixels
+    d = -(nx * px[..., 0] + ny * px[..., 1])
+    top = np.maximum(np.ceil(px[..., 1].min(axis=1) - 0.5), 0).astype(np.int64)
+    rows = np.maximum(np.minimum(np.floor(px[..., 1].max(axis=1) - 0.5), grid - 1).astype(np.int64) - top + 1, 0)
+    out = [(np.zeros(0, np.int32),) * 3]
+    for s, e in _steps(rows, _OVERLAP_CHUNK):
+        t, row = _unroll(top[s:e], rows[s:e])
+        t += s
+        lo, hi = np.full(len(t), 0.0), np.full(len(t), float(grid))
+        for k in range(3):
+            n = nx[t, k]
+            need = _OVERLAP_INSET - ny[t, k] * (row + 0.5) - d[t, k]        # n x > need
+            flat = np.abs(n) < 1e-9
+            cut = need / np.where(flat, 1.0, n)
+            lo = np.where(~flat & (n > 0), np.maximum(lo, cut), lo)
+            hi = np.where(~flat & (n < 0), np.minimum(hi, cut), hi)
+            hi = np.where(flat & (need >= 0), -1.0, hi)
+        left = np.maximum(np.floor(lo - 0.5) + 1, 0)
+        many = np.minimum(np.ceil(hi - 0.5) - 1, grid - 1) - left + 1
+        on = many > 0
+        out.append((t[on].astype(np.int32), (row[on] * grid + left[on]).astype(np.int32), many[on].astype(np.int32)))
+    return [np.concatenate(part) for part in zip(*out)]
+
+
+def uv_texel_overlap(tri, island, grid=OVERLAP_GRID, max_islands=20, max_rows=_OVERLAP_MAX_ROWS):
+    """Texels whose centre lies in more than one UV triangle. tri is (T, 3, 2) in tile units, island the T island ids.
+
+    The grid is the 0-1 tile, or the square round the whole layout when any of it lies outside the tile.
+    A centre must lie _OVERLAP_INSET pixels inside a triangle's edges: two faces that share an edge would otherwise both
+    claim every centre that falls on it (a quad cut on its diagonal has 1024 of them). So touching is never overlap, and
+    a fold thinner than a texel can be missed - uv_overlap_report measures that exactly. A layout under which no centre
+    lies at all was not measured, and says so.
+    overlapIslands: {island, overlapTexels, foldedTexels (covered twice by the island's own faces), withIslands (up to
+    10 others on the same texels)}, the most texels first; None when the stack is too deep to walk
+    (_OVERLAP_MAX_NAMED). Pure numpy, no bpy."""
+    import numpy as np
+    tri = np.asarray(tri, dtype=np.float64).reshape(-1, 3, 2)
+    island = np.asarray(island, dtype=np.int64).reshape(-1)
+    if not len(tri):
+        return overlap_not_measured("the mesh has no faces")
+    if not np.isfinite(tri).all():
+        return overlap_not_measured("the layout holds a UV that is not a finite number")
+    lo, hi = tri.min(axis=(0, 1)), tri.max(axis=(0, 1))
+    if (lo >= -_EPS).all() and (hi <= 1.0 + _EPS).all():
+        lo, span = np.zeros(2), 1.0
+    else:
+        span = float((hi - lo).max())
+    px = (tri - lo) * (grid / span)
+    a, b, c = px[:, 0], px[:, 1], px[:, 2]
+    area2 = (b[:, 0] - a[:, 0]) * (c[:, 1] - a[:, 1]) - (b[:, 1] - a[:, 1]) * (c[:, 0] - a[:, 0])
+    px = np.where(area2[:, None, None] < 0, px[:, ::-1], px)              # every triangle counter-clockwise
+    on = np.abs(area2) > 1e-9
+    if not on.any():
+        return overlap_not_measured("no face has any UV area")
+    px, island = px[on], island[on]
+    tall = float(np.ptp(px[..., 1], axis=1).sum())
+    if tall > max_rows:
+        return overlap_not_measured("the faces cross %.0f pixel rows of the %d grid between them, over the %d this "
+                                    "count walks; uv_overlap_report clips the pairs" % (tall, grid, max_rows))
+    t, first, many = _texel_runs(px, grid)
+    cells = grid * grid
+    # +1 where a run starts and -1 past its end: the running sum is how many triangles cover each texel
+    count = np.cumsum(np.bincount(first, minlength=cells + 1) - np.bincount(first + many, minlength=cells + 1))[:cells]
+    covered, twice = int((count > 0).sum()), int((count > 1).sum())
+    if not covered:
+        return overlap_not_measured("no texel centre of the %d grid lies inside a face: the grid is %.3g tile(s) wide and "
+                                    "every face is smaller or thinner than its texels; uv_overlap_report clips the pairs"
+                                    % (grid, span))
+    out = {"overlapTexels": twice, "overlapResolution": grid, "coveredTexels": covered,
+           "overlapShare": _r(twice / covered), "overlapIslands": [], "islandsOverlapping": 0,
+           "overlapNotMeasured": None}
+    if not twice:
+        return out
+    # WHICH ISLANDS: only the runs that hold a texel covered twice are walked
+    before = np.concatenate(([0], np.cumsum(count > 1)))
+    on = before[first + many] > before[first]
+    first, many = first[on], many[on].astype(np.int64)
+    ids, owner = np.unique(island[t[on]], return_inverse=True)
+    owner = owner.reshape(-1)
+    out["islandsOverlapping"] = len(ids)
+    if int(many.sum()) > _OVERLAP_MAX_NAMED:
+        out["overlapIslands"] = None
+        return out
+    keys = []
+    for s, e in _steps(many, _OVERLAP_CHUNK):
+        run, texel = _unroll(first[s:e], many[s:e])
+        on = count[texel] > 1
+        keys.append(owner[s:e][run[on]] * cells + texel[on])
+    key, times = np.unique(np.concatenate(keys), return_counts=True)
+    who, where = key // cells, key % cells
+    texels = np.bincount(who, minlength=len(ids))
+    folded = np.bincount(who[times > 1], minlength=len(ids))
+    for i in np.argsort(-texels, kind="stable")[:max_islands]:
+        mine = np.zeros(cells, dtype=bool)
+        mine[where[who == i]] = True
+        others = np.bincount(who[mine[where] & (who != i)], minlength=len(ids))
+        out["overlapIslands"].append({
+            "island": int(ids[i]), "overlapTexels": int(texels[i]), "foldedTexels": int(folded[i]),
+            "withIslands": [int(ids[j]) for j in np.argsort(-others, kind="stable")[:10] if others[j]]})
+    return out
+
+
+def mesh_texel_overlap(me, layer_name, face_island):
+    """uv_texel_overlap of a mesh's UV layer; face_island is each polygon's island id. The unwrap that asks has already
+    written the layer, so nothing here may fail it: what cannot be measured answers why."""
+    try:
+        import numpy as np
+        layer = me.uv_layers.get(layer_name) or me.uv_layers.active
+        me.calc_loop_triangles()
+        n = len(me.loop_triangles)
+        uv = np.empty(len(layer.data) * 2, dtype=np.float32)
+        layer.data.foreach_get("uv", uv)
+        loops, faces = np.empty(n * 3, dtype=np.int32), np.empty(n, dtype=np.int32)
+        me.loop_triangles.foreach_get("loops", loops)
+        me.loop_triangles.foreach_get("polygon_index", faces)
+        return uv_texel_overlap(uv.reshape(-1, 2)[loops].reshape(-1, 3, 2), np.asarray(face_island)[faces])
+    except Exception as exc:       # noqa: BLE001 - see above
+        return overlap_not_measured("%s: %s" % (type(exc).__name__, exc))
+
+
 # ====================================================================================== uv_stretch_attribute
 UV_STRETCH_ATTRIBUTE_PARAMS = ("object", "name", "uvLayer", "layer", "measure", "attribute", "threshold")
 

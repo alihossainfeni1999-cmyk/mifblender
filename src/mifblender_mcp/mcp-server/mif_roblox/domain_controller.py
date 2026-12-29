@@ -234,7 +234,7 @@ def selection_graph(elements, start=None):
 _EL_PROPS = ["Visible", "AbsolutePosition", "AbsoluteSize", "Selectable", "Interactable", "Active", "SelectionOrder",
              "SelectionGroup", "NextSelectionUp", "NextSelectionDown", "NextSelectionLeft", "NextSelectionRight",
              "SelectionBehaviorUp", "SelectionBehaviorDown", "SelectionBehaviorLeft", "SelectionBehaviorRight"]
-_TEXT_PROPS = ["TextSize", "TextScaled", "TextBounds", "Text"]
+_TEXT_PROPS = ["TextSize", "TextScaled", "TextBounds", "Text", "TextFits"]
 _SG_PROPS = ["Enabled", "ScreenInsets", "IgnoreGuiInset", "ClipToDeviceSafeArea", "SafeAreaCompatibility", "AbsoluteSize",
              "DisplayOrder"]
 
@@ -306,6 +306,8 @@ def read_ui(root, cap):
             if "TextSize" in vals:
                 el.update(textSize=vals.get("TextSize"), textScaled=vals.get("TextScaled"),
                           textBounds=_xy(vals.get("TextBounds")), text=vals.get("Text"))
+            if cls in TEXT_CLASSES:
+                el["textFits"] = vals.get("TextFits")
             if vals.get("ClipsDescendants"):
                 el["clips"] = True
             if cls == "ScrollingFrame":
@@ -494,6 +496,9 @@ def judge_ui(sg_list, elements, start, min_button_px, min_text_px, cap, screen_f
            "advisory": advisory, "edgeButtons": edge, "offScreen": off, "layoutRan": laid,
            "notInteractable": sorted(e["path"] for e in shown if e.get("interactable") is False),
            "truncated": len(elements) >= cap}
+    rep["textFits"] = [{"path": e["path"], "className": e["className"], "visible": e.get("visible"),
+                        "textFits": e.get("textFits") if isinstance(e.get("textFits"), bool) else None}
+                       for e in elements if e.get("className") in TEXT_CLASSES]
     scroll, badges = judge_rims(elements, pads, strokes)
     rep.update(scrollPadding=scroll, badgesOverSiblings=badges)
     problems = []
@@ -604,8 +609,9 @@ local function clip(s)
 	local stop = utf8.offset(s, 41)
 	return if stop then string.sub(s, 1, stop - 1) else s
 end
-local cap, n = %(cap)s, 0
 local pg = player:FindFirstChildOfClass("PlayerGui")
+local function readGui(r)
+local cap, n = %(cap)s, 0
 for _, sg in (pg and pg:GetChildren() or {}) do
 	if sg:IsA("ScreenGui") then
 		table.insert(r.screenGuis, { path = sg:GetFullName(), name = sg.Name, enabled = sg.Enabled,
@@ -631,6 +637,7 @@ for _, sg in (pg and pg:GetChildren() or {}) do
 					e.textScaled = g.TextScaled
 					e.textBounds = { r1(g.TextBounds.X), r1(g.TextBounds.Y) }
 					e.text = clip(g.Text)
+					e.textFits = g.TextFits
 				end
 				if g.ClipsDescendants then e.clips = true end
 				if g:IsA("ScrollingFrame") then e.scrollDirection = g.ScrollingDirection.Name end
@@ -650,12 +657,14 @@ for _, sg in (pg and pg:GetChildren() or {}) do
 	end
 end
 r.truncated = n >= cap
+r.selected = full(GS.SelectedObject)
+end
+readGui(r)
 r.tenFoot = GS:IsTenFootInterface()
 r.displaySize = GS.ViewportDisplaySize.Name
 r.gamepadEnabled = UIS.GamepadEnabled
 r.viewport = { workspace.CurrentCamera.ViewportSize.X, workspace.CurrentCamera.ViewportSize.Y }
 pcall(function() r.preferredInput = UIS.PreferredInput.Name end)
-r.selected = full(GS.SelectedObject)
 -- holds (N58): each input the game's hook marks as repeating is held, a screen opened over it through the hook, and
 -- released there; the hook's tick count says whether the action still repeats a second later (HOLD_STEPS in Python)
 if %(holds)s then
@@ -877,6 +886,57 @@ if %(presses)s then
 		end
 	end
 end
+-- Keep the initial audit and the input checks intact. Each opened screen gets its own selection graph.
+if %(opens)s then
+	r.screens = {}
+	local opener = game
+	for name in string.gmatch("%(openhook)s", "[^%%.]+") do
+		opener = opener and (opener:FindFirstChild(name) or (opener == game and game:FindService(name)) or nil)
+	end
+	if not opener or not (opener:IsA("BindableFunction") or opener:IsA("RemoteFunction")) then
+		r.openError = "no BindableFunction or RemoteFunction at %(openhook)s"
+	else
+		for _, screen in ipairs({ %(screens)s }) do
+			local row = { screen = screen, screenGuis = {}, elements = {}, pads = {}, strokes = {} }
+			table.insert(r.screens, row)
+			local done, success, answer = false, false, nil
+			-- A BindableFunction with no handler can wait forever. Keep the reports already read.
+			local deadline = os.clock() + %(opentime)s
+			task.spawn(function()
+				success, answer = pcall(function()
+					if opener:IsA("RemoteFunction") then return opener:InvokeServer(screen) end
+					return opener:Invoke(screen)
+				end)
+				done = true
+			end)
+			while not done and os.clock() < deadline do task.wait() end
+			if not done then
+				row.error = "open hook timed out. Check its handler at %(openhook)s"
+				break
+			elseif not success or answer == false then
+				row.error = "open hook failed: " .. tostring(answer)
+				continue
+			end
+			-- A server's reply can reach the client before the resulting UI change.
+			local function visible()
+				local obj = pg
+				for name in string.gmatch(screen, "[^%%.]+") do
+					obj = obj and obj:FindFirstChild(name)
+					if not obj or (obj:IsA("ScreenGui") and not obj.Enabled)
+						or (obj:IsA("GuiObject") and not obj.Visible) then return false end
+				end
+				return obj ~= nil and (obj:IsA("ScreenGui") or obj:IsA("GuiObject"))
+			end
+			while not visible() and os.clock() < deadline do task.wait() end
+			task.wait()
+			if not visible() then
+				row.error = "screen is missing or hidden under PlayerGui. Check its path and open handler"
+			else
+				readGui(row)
+			end
+		end
+	end
+end
 r.readSeconds = os.clock() - t00
 ''' + CLIENT_EMIT + r'''
 print("%(base)s-DONE: " .. (os.clock() - t00))
@@ -968,16 +1028,17 @@ def _device_restore(T, before):
     return out
 
 
-def play_half(seconds=None, wait=3, cap=1000, players=1, diag=None, hook=None, presses=False):
+def play_half(seconds=None, wait=3, cap=1000, players=1, diag=None, hook=None, presses=False,
+              open_hook=None, screens=None):
     """A LocalScript in StarterPlayerScripts for one play test (full mode or MifBridge's scratch place), removed after;
     the client prints its bound actions and prompts. players 1 is a one-player multiplayer test, None a solo test (the
     console run: its client is the simulated device, RB1881). hook, a dot path to the game's BindableFunction, adds the
     hold check (N58); presses the press check (N75). (result, error, wrote)."""
     # holds and presses need the client's view at its own size: a minimized client's view is a few hundred px, so a
     # screen opened over it never reached a button outside it (RB2743); the window is kept behind the person's, unfocused
-    return play_client(probe_source(wait, cap, hook, presses), PROBE_MARK, PROBE_SCRIPT,
-                       seconds or window(wait, cap, hook, presses), players=players, diag=diag,
-                       windows="behind" if hook or presses else None)
+    return play_client(probe_source(wait, cap, hook, presses, open_hook, screens), PROBE_MARK, PROBE_SCRIPT,
+                       seconds or window(wait, cap, hook, presses, screens), players=players, diag=diag,
+                       windows="behind" if hook or presses or open_hook else None)
 
 
 # The hold check: each input is held HOLD_HELD s (its ticks must rise: the hold started), a screen is
@@ -992,9 +1053,14 @@ PRESS_WAIT, MAX_PRESSES = 0.6, 24
 PRESS_SECONDS = 1.0     # one button's steps: the snapshot, the click, the wait and the second snapshot
 
 
-def probe_source(wait, cap, hook=None, presses=False):
+OPEN_SECONDS = 5
+
+
+def probe_source(wait, cap, hook=None, presses=False, open_hook=None, screens=None):
     """The audit's client probe for one run."""
     return PROBE_SOURCE % {"wait": wait, "mark": PROBE_MARK, "base": PROBE_MARK.rstrip(":"), "cap": int(cap),
+                           "opens": "true" if open_hook else "false", "openhook": open_hook or "",
+                           "screens": ", ".join(json.dumps(s) for s in screens or []), "opentime": OPEN_SECONDS,
                            "chunk": CHUNK, "grace": UI_GRACE, "stable": UI_STABLE, "settle": UI_SETTLE,
                            "roblox": ", ".join('["%s"] = true' % n for n in sorted(ROBLOX_GUIS)),
                            "holds": "true" if hook else "false", "hook": hook or "", "maxholds": MAX_HOLDS,
@@ -1007,13 +1073,14 @@ UI_STABLE = 2           # seconds the game's UI must hold the same descendant co
 UI_SETTLE = 12          # seconds at most the probe waits for that, after the first ScreenGui
 
 
-def window(wait, cap, hook=None, presses=False):
+def window(wait, cap, hook=None, presses=False, screens=None):
     """The play window the audit asks for: the probe's wait, up to UI_GRACE more for the game's first ScreenGui, then
     time to read the UI and print it, with a hook the holds and with presses the press check. The window starts
     once the client probe said it runs (the play probe's client wait, plugin 0.17.8), which is when this script starts
     too; reading and printing 1505 elements took 0.11 s after the wait live (RB2071)."""
     return (wait + UI_GRACE + UI_SETTLE + 5 + int(cap) // 500 + (int(MAX_HOLDS * HOLD_SECONDS) + 2 if hook else 0)
-            + (int(MAX_PRESSES * PRESS_SECONDS + PRESS_WAIT) + 2 if presses else 0))
+            + (int(MAX_PRESSES * PRESS_SECONDS + PRESS_WAIT) + 2 if presses else 0)
+            + len(screens or []) * (OPEN_SECONDS + 1 + int(cap) // 500))
 
 
 def judge_holds(h):
@@ -1106,6 +1173,8 @@ def silence(p, mark, name, seconds):
     p = p if isinstance(p, dict) else {}
     clients = [c for c in p.get("clients") or [] if isinstance(c, dict)]
     if not clients:
+        if p.get("refusedRule") == "timeout":
+            return "out-of-time", "the play test timed out before a client reported. Check the client startup time"
         if not p.get("ok"):
             return "probe-failed", "the play test failed before any client reported: %s" % (p.get("error") or "no error given")
         missing = (p.get("clientsMissing") or {}).get("players") or []
@@ -1125,13 +1194,21 @@ def silence(p, mark, name, seconds):
             err = next((rows[j][0] for j in range(i, max(-1, i - 5), -1) if rows[j][1] == "MessageError"), m)
             return "script-error", "the probe script errored in the client: %s" % err[:500]
     ran = [t for m, _ty, t in rows if base + "-RUN:" in m]
+    if p.get("partialReports") or any(c.get("partial") for c in clients):
+        return "report-lost", ("client output was incomplete (%s). Lower max_elements or request fewer screens" %
+                               (p.get("clientsWarning") or "only part of the report arrived"))
     cut = [c.get("logsCut") for c in clients if isinstance(c.get("logsCut"), dict)]
-    if cut and (ran or not any(base in m for m, _ty, _t in rows)):
-        return "output-cut", ("the client's Output came back cut (%s): the answer's lines were among those dropped - lower "
-                              "max_elements, or the game's own printing" % cut[0].get("keptAs", "first and last lines"))
+    cut += [c for c in (p.get("cuts") or {}).get("clients") or [] if isinstance(c, dict) and c.get("cut")]
+    if cut:
+        return "output-cut", ("the client's Output came back cut (%s). Lower max_elements or reduce the game's printing"
+                              % cut[0].get("keptAs", "first and last lines"))
+    if any(base + "-DONE:" in m for m, _ty, _t in rows):
+        return "report-lost", "the client finished but its audit output was lost. Lower max_elements or request fewer screens"
     if ran:
-        return "out-of-time", ("the probe script started in the client but printed nothing before the client reported at "
-                               "the end of the %gs window: the UI took longer to read and print - lower max_elements" % seconds)
+        return "out-of-time", ("the probe script started but no answer arrived by the end of the %gs window. "
+                               "Check the open handler or lower max_elements" % seconds)
+    if not rows:
+        return "report-lost", "the client reported without Output rows. Check client logging and lower max_elements"
     return "never-ran", ("the client reported, but the probe script never started in it (no %s-RUN line): a script in "
                          "StarterPlayerScripts did not reach this client" % base)
 
@@ -1254,16 +1331,54 @@ def judge_actions(res):
     return no_pad, prompt_no_pad, builtin
 
 
+def _client_ui(res, min_button_px, min_text_px, max_elements, console):
+    """Judge one client snapshot using the same rules for the initial UI and each opened screen."""
+    all_guis = res.get("screenGuis") or []
+    guis = [g for g in all_guis if g.get("name") not in ROBLOX_GUIS]
+    keep = {g["path"] for g in guis}
+    for e in res.get("elements") or []:
+        i = e.get("sgi") if isinstance(e, dict) else None
+        if "screenGui" not in e and isinstance(i, int) and 1 <= i <= len(all_guis):
+            e["screenGui"] = all_guis[i - 1].get("path")
+    elements = [e for e in res.get("elements") or [] if e.get("screenGui") in keep]
+    effective_visibility(guis, elements)
+    pads = [p for p in res.get("pads") or [] if isinstance(p, dict)]
+    strokes = [s for s in res.get("strokes") or [] if isinstance(s, dict)]
+    rep, problems, _shown = judge_ui(guis, elements, res.get("selected"), min_button_px, min_text_px,
+                                     max_elements, screen_fails=False, pads=pads, strokes=strokes)
+    rep["robloxGuis"] = sorted(g.get("name") for g in all_guis if g.get("name") in ROBLOX_GUIS)
+    rep["truncated"] = bool(res.get("truncated"))
+    if console:
+        rep["screenNote"] = ("positions are the solo client's, at the simulated console's view (%s): off-"
+                             "screen and edge buttons are reported, not failed" % (res.get("viewport"),))
+    return rep, problems, guis, elements
+
+
 # ---------------------------------------------------------------- the tool
 @_tool
 def rbx_controller_audit(root: Any = "StarterGui", play: bool = False, console: str = None, screenshot: bool = False,
                          min_button_px: float = None, min_text_px: float = None, max_elements: int = 1000,
-                         play_wait: float = 3, hold_hook: str = None, press_buttons: bool = False) -> dict:
+                         play_wait: float = 3, hold_hook: str = None, press_buttons: bool = False,
+                         open_hook: str = None, screens: list[str] = None) -> dict:
     "Roblox Studio: can a gamepad drive this game's UI and actions? For every ScreenGui under root (default StarterGui) and each visible GuiButton and TextBox: Selectable, its NextSelectionUp/Down/Left/Right links (a link to a hidden, missing or non-Selectable object is a deadLink), and for a direction with no link the neighbour Studio's automatic navigation would pick - MODELED (nearest selectable that way, a SelectionGroup with SelectionBehavior Stop kept), because a plugin cannot drive that navigation; then every button reachable from the first selected object (GuiService.SelectedObject, else lowest SelectionOrder then top-left) and the moves each takes. Sizes and text sizes are reported; Roblox's console guidelines give no pixel numbers, so min_button_px and min_text_px only add advisory rows and never fail. ScreenInsets per ScreenGui (DeviceSafeInsets reads IgnoreGuiInset true, RB1416) and buttons a ScreenInsets None gui puts on the screen edge. console 'xbox', 'ps4' or 'ps5' sets the device simulator first (IsTenFootInterface true, ViewportDisplaySize Large, 1920 x 1080: RB1443), measures under it, captures with screenshot true, and stops the simulator after. play true also runs a play test - one player, or solo with console (below) - (full mode or MifBridge's scratch place; a LocalScript written to StarterPlayerScripts for that test and removed after; one an earlier audit left, its caller ended mid play test, is removed first when its source is MifBridge's own probe and no play test of this port holds the play lock, and clearedLeftover says so - a script of that name that is not ours is never touched, and the refusal names rbx_destroy) whose client, play_wait seconds in (default 3: time for the game's own LocalScripts to build their UI), reports what it shows: the same checks on every ScreenGui in its PlayerGui (playerGui - a UI a LocalScript builds at run time is audited there; Roblox's own Freecam, TouchGui, VRBlurScreen, Chat, BubbleChat and ProximityPrompts (the default prompt's button) are listed apart), every ContextActionService bound action (GetAllBoundActionInfo) with the game's actions no gamepad input reaches (Roblox's own, BindAction names from its client scripts, are listed apart as robloxActions), and every ProximityPrompt by the GamepadKeyCode it holds (a new prompt holds ButtonX, RB1473, so one that sets only KeyboardKeyCode still passes); with console the test is a SOLO play test instead, whose client runs as the simulated console - IsTenFootInterface true, ViewportDisplaySize Large, a 1919 x 1079 view under an 87 px top bar, but GamepadEnabled false and PreferredInput KeyboardAndMouse, so a UI shown only when GamepadEnabled is true stays hidden there (RB1881) - and clientTenFoot, clientDisplaySize, clientViewport and clientPreferredInput say what it read; a client that does not read ten-foot fails the audit (a one-player multiplayer test's client is a desktop window the simulator never reaches, RB1444). 'Nothing was audited' fails only when neither root nor the play client's PlayerGui has a ScreenGui: a game whose UI is all built at run time leaves StarterGui empty, which is normal - editTree says so and the client's PlayerGui is audited. The play half needs MifBridge plugin 0.17.8 or later (its play server waits for the client, RB1850), read from the connected plugin: an older one - a running Studio keeps the plugin it loaded (RB1970) - is named with the restart and nothing is run. The client probe says it runs as it starts, waits play_wait and then up to 4 s more for a ScreenGui that is not Roblox's own (a client blocked at its start runs play_wait out before the game builds its UI, RB2074), then until that UI stops being built - its descendant count the same for 2 s, for at most 12 s - and answers uiSettled (a HUD a client script builds behind WaitForChild calls was read half-built on a slow start; a UI still changing at the deadline is answered uiSettled false), and is given that plus time to read and print max_elements; when no answer comes back, play.why and the error say which: no-client (the probe's clientsWarning), report-lost (the client ran but its report, too large, never arrived: lower max_elements), script-error (with the client's own error message), out-of-time, output-cut, never-ran or probe-failed. A label's text is kept to its first 40 characters, never cut inside one (a cut emoji stopped the JSON, RB2070). Rims and badges (both halves): a ScrollingFrame whose UIPadding on a scrolling edge (ScrollingDirection X: Left and Right, Y: Top and Bottom) is less than the widest rim a UIStroke draws outside one of its children (BorderStrokePosition Outer draws Thickness, Center half, Inner none; a Contextual stroke on text draws none) is a scrollPadding row per edge and fails - the first and last cards' rims are cut there; an element that pokes outside its parent (one that does not clip it) over a sibling of that parent - a tab's badge over the next tab - is a badgesOverSiblings row, failed in the edit tree and reported only in the play client (its minimized window's layout). hold_hook (with play; a dot path from game to a BindableFunction the game's LocalScript answers, e.g. ReplicatedStorage.MifAuditHook) checks that a held input ends when a screen opens over it: the hook answers 'repeating' with a list of the inputs the game repeats while held - 'key:<KeyCode>', 'button:<path under PlayerGui>' or the GuiButton itself, 'mouse' (MouseButton1 at the view's center) - 'ticks' with a number that rises each time a repeating action runs, and 'open_screen' and 'close_screen' by opening and closing one of its screens. Each input (at most 8) is held through UserInputService:CreateVirtualInput (SendKey, or SendMouseButton at the button's center plus the GUI inset, RB2740) for 0.6 s - its ticks must rise - then a screen is opened over it and it is released 0.3 s later; a tick in the 1 s from 0.2 s after the release is a hold still running (holds.stillRunning: a screen took the release, RB2741), and the probe then presses and releases it again with no screen open, as a player would (stoppedByRepress). A hold that never started, a missing hook or one that marks nothing fails too. press_buttons (with play) checks that a press answers where it was pressed: after a 0.6 s look at what changes with no press at all (a ticking label, left out), each visible GuiButton inside a panel - a frame under its ScreenGui; a button that is the ScreenGui's own child has no panel and is not pressed - is clicked through CreateVirtualInput's SendMouseButton at its center plus the GUI inset (at most 24, in PlayerGui order; one hidden or covered by then is skipped and named), and the game's ScreenGuis are compared 0.6 s later (Visible, Position, Size, colors and transparency, Text, Image, ScreenGui Enabled, UIStroke): a button whose press changed nothing inside its own panel - the ScreenGui's child that holds it - but something in another ScreenGui or another of its ScreenGui's top frames (a toast) is presses.answeredElsewhere and fails; one that changed nothing visible anywhere is presses.noVisibleAnswer, reported only (a server's answer can take longer). The presses are real clicks in the play test: the game's own handlers run. A run that pressed nothing fails. ok is false when a button is unreachable or not Selectable, a link is dead, an action or prompt has no gamepad input, a scroll edge cuts a rim, a hold runs on, a press answers only in another layer, or nothing was audited. Read only otherwise."
     if not isinstance(play, bool) or not isinstance(screenshot, bool) or not isinstance(press_buttons, bool):
         return _no("play, screenshot and press_buttons are true or false")
     if press_buttons and not play:
         return _no("press_buttons presses the play client's buttons: give play true too", refusedRule="type")
+    if open_hook is not None or screens is not None:
+        hp = V.split_path(open_hook) if isinstance(open_hook, str) else None
+        if not play or not hp or any(not re.fullmatch(r"[A-Za-z0-9_ -]+", n) for n in hp):
+            return _no("open_hook needs play true and a BindableFunction or RemoteFunction path from game",
+                       refusedRule="type")
+        if (not isinstance(screens, list) or not 1 <= len(screens) <= 16
+                or any(not isinstance(s, str) or len(s) > 200 or not re.fullmatch(
+                    r"[A-Za-z0-9_ -]+(?:\.[A-Za-z0-9_ -]+)*", s) for s in screens)
+                or len(set(screens)) != len(screens)):
+            return _no("screens needs 1-16 distinct paths under PlayerGui, such as Menu.Bag and Menu.Map",
+                       refusedRule="type")
+        open_hook = ".".join(hp)
+        if any("__MIFRUN__" in s for s in [open_hook] + screens):
+            return _no("choose paths without the reserved probe token __MIFRUN__", refusedRule="type")
     if console is not None and console not in CONSOLES:
         return _no("console is one of %s (the device simulator's console devices), or omitted" % ", ".join(CONSOLES))
     for nm, v in (("min_button_px", min_button_px), ("min_text_px", min_text_px)):
@@ -1282,6 +1397,11 @@ def rbx_controller_audit(root: Any = "StarterGui", play: bool = False, console: 
                        "ReplicatedStorage.MifAuditHook), with play true", refusedRule="type")
         hold_hook = ".".join(hp)
     T = _T()
+    if play:
+        # Check before reading the edit tree, whose failed resolve would otherwise hide a disconnected Studio.
+        have, older, bad = T._plugin_older(T.CLIENT_WAIT_PLUGIN)
+        if bad:
+            return bad
     out = {"root": V.join_path(V.split_path(root)), "guideline": GUIDELINE}
     sim = None
     before = None
@@ -1318,7 +1438,6 @@ def rbx_controller_audit(root: Any = "StarterGui", play: bool = False, console: 
             # one-player multiplayer test's client is a desktop window the simulator never reaches (RB1444)
             # the play half needs a plugin whose play server waits for its clients (0.17.8, RB1850): an older one, read
             # from rbx_status (a running Studio keeps the plugin it loaded, RB1970), is named with the restart, not run
-            have, older = T._plugin_older(T.CLIENT_WAIT_PLUGIN)
             if older:
                 res, wrote, diag = None, None, {"why": "plugin-old"}
                 perr = ("this Studio runs MifBridge plugin %s, and the play half needs %s or later (its play server waits "
@@ -1327,7 +1446,7 @@ def rbx_controller_audit(root: Any = "StarterGui", play: bool = False, console: 
             else:
                 diag = {}
                 res, perr, wrote = play_half(wait=play_wait, cap=max_elements, players=None if console else 1, diag=diag,
-                                             hook=hold_hook, presses=press_buttons)
+                                             hook=hold_hook, presses=press_buttons, open_hook=open_hook, screens=screens)
             out["play"] = {"wrote": wrote, "solo": bool(console), "plugin": have}
             if perr:
                 out["play"].update(error=perr, why=diag.get("why"),
@@ -1353,27 +1472,43 @@ def rbx_controller_audit(root: Any = "StarterGui", play: bool = False, console: 
                     problems.append("%d bound action(s) take no gamepad input: %s" % (len(no_pad), ", ".join(no_pad[:10])))
                 if prompt_no_pad:
                     problems.append("%d prompt(s) have no GamepadKeyCode" % len(prompt_no_pad))
-                # what the client shows: its PlayerGui, judged like the edit tree
-                all_guis = res.get("screenGuis") or []
-                client_guis = [g for g in all_guis if g.get("name") not in ROBLOX_GUIS]
-                keep = {g["path"] for g in client_guis}
-                for e in res.get("elements") or []:
-                    i = e.get("sgi") if isinstance(e, dict) else None
-                    if "screenGui" not in e and isinstance(i, int) and 1 <= i <= len(all_guis):
-                        e["screenGui"] = all_guis[i - 1].get("path")
-                cel = [e for e in res.get("elements") or [] if e.get("screenGui") in keep]
-                effective_visibility(client_guis, cel)
-                cpads = [p for p in res.get("pads") or [] if isinstance(p, dict)]
-                cstrokes = [s for s in res.get("strokes") or [] if isinstance(s, dict)]
-                crep, cprob, _cshown = judge_ui(client_guis, cel, res.get("selected"), min_button_px, min_text_px,
-                                                max_elements, screen_fails=False, pads=cpads, strokes=cstrokes)
-                crep["robloxGuis"] = sorted(g.get("name") for g in all_guis if g.get("name") in ROBLOX_GUIS)
-                crep["truncated"] = bool(res.get("truncated"))
-                if console:
-                    crep["screenNote"] = ("positions are the solo client's, at the simulated console's view (%s): off-"
-                                          "screen and edge buttons are reported, not failed" % (res.get("viewport"),))
+                crep, cprob, client_guis, _cel = _client_ui(res, min_button_px, min_text_px, max_elements, console)
                 out["play"]["playerGui"] = crep
                 problems += ["play client: " + x for x in cprob]
+                if open_hook:
+                    reports = []
+                    out["play"].update(openHook=open_hook, screens=reports)
+                    rows = res.get("screens")
+                    if res.get("openError"):
+                        problems.append("open_hook: " + str(res["openError"]))
+                    if not isinstance(rows, list):
+                        rows = []
+                    for i, screen in enumerate(screens):
+                        row = rows[i] if i < len(rows) and isinstance(rows[i], dict) else {}
+                        report = {"screen": screen, "ok": False}
+                        reports.append(report)
+                        if row.get("screen") != screen or row.get("error"):
+                            why = row.get("error") or "no matching client snapshot. Check the open handler and time limit"
+                            report["error"] = why
+                            problems.append("%s: %s" % (screen, why))
+                            continue
+                        snap, issues, guis, els = _client_ui(dict(row, viewport=res.get("viewport")), min_button_px,
+                                                           min_text_px, max_elements, console)
+                        report["playerGui"] = snap
+                        # A successful invocation alone could still leave just the HUD on screen.
+                        paths = [g["path"].rsplit(".", 1)[0] + "." + screen for g in guis
+                                 if g.get("name") == screen.split(".")[0] and g.get("enabled") is not False]
+                        seen = [e for e in els if e.get("visible") and e.get("rect") and min(e["rect"][2:]) > 0
+                                and any(e["path"] == p or e["path"].startswith(p + ".") for p in paths)]
+                        if not seen:
+                            issues.append("no visible element in the requested screen. Check the path or raise max_elements")
+                        elif not client_guis:
+                            client_guis = guis
+                        report["visibleElements"] = len(seen)
+                        report["ok"] = not issues
+                        if issues:
+                            report["problems"] = issues
+                            problems += ["%s: %s" % (screen, x) for x in issues]
                 if hold_hook:
                     hrep, hprob = judge_holds(res.get("holds"))
                     out["play"]["holds"] = dict(hrep, hook=hold_hook)

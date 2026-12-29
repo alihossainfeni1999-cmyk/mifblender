@@ -754,7 +754,10 @@ def verify_pairs(meshes, parts, tolerance):
                                  **({} if ang <= ANGLE_TOL else {"why": "the part is turned %.2f degrees from the file's "
                                                                        "axes: an import keeps them (file -X, +Y, -Z)" % ang})}
         po = p.get("pivotOffset")
-        if po:
+        if f.get("skinned") or p.get("hasBones"):
+            checks["pivot"] = {"pass": None, "why": "n/a for a skinned import",
+                               "note": "A rig keeps its pivot at the rig origin. Use rbx_rig_check to check the bones."}
+        elif po:
             off = math.sqrt(sum(x * x for x in po["position"]))
             pang = _angle(po["rotation"])
             checks["pivot"] = {"pass": off <= 1e-3 and pang <= ANGLE_TOL, "offset": [round(x, 6) for x in po["position"]],
@@ -811,7 +814,7 @@ def rbx_import_verify(file: str, target: Any, tolerance: float = 0.01, triangles
     meshes = {}
     for m in sc.meshes:
         size, center = F.rbx_box(m)
-        meshes[m["name"]] = {"size": size, "center": center, "triangles": m["triangles"]}
+        meshes[m["name"]] = {"size": size, "center": center, "triangles": m["triangles"], "skinned": m["skinned"]}
     paths = []
     for t in targets:
         parts = V.split_path(t)
@@ -843,8 +846,22 @@ def rbx_import_verify(file: str, target: Any, tolerance: float = 0.01, triangles
         if r.get("error") or cf is None:
             unread.append({"part": V.join_path(p), "error": r.get("error") or "no CFrame read"})
             continue
-        parts.append({"path": V.join_path(p), "name": v.get("Name") or p[-1], "meshSize": G._v3(v.get("MeshSize")),
-                      "size": G._v3(v.get("Size")), "cframe": cf, "pivotOffset": po})
+        # Only a Bone directly under this part counts. A failed read leaves the static pivot check in place.
+        name = v.get("Name") or p[-1]
+        has_bones = False
+        if not meshes.get(name, {}).get("skinned"):
+            page = 0
+            while True:
+                q = T._rbx("query", root=p, className="Bone", page=page, pageSize=500)
+                if not q.get("ok"):
+                    break
+                has_bones = any(x.get("className") == "Bone" and isinstance(x.get("path"), list)
+                                and T.same_parent(x["path"][:-1], p) for x in q.get("matches") or [])
+                if has_bones or not q.get("more"):
+                    break
+                page += 1
+        parts.append({"path": V.join_path(p), "name": name, "meshSize": G._v3(v.get("MeshSize")),
+                      "size": G._v3(v.get("Size")), "cframe": cf, "pivotOffset": po, "hasBones": has_bones})
     if triangles:
         for p in parts:
             mi = T.rbx_mesh_inspect(p["path"])

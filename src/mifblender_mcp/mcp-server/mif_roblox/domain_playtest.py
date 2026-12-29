@@ -29,6 +29,7 @@ import functools
 import json
 import math
 import re
+from typing import Any, Dict, List, Union
 
 from mif_roblox import domain_logic as DL
 from mif_roblox import logic_luau as LU
@@ -137,6 +138,155 @@ local function snapshot(path)
 	return s
 end
 '''
+
+# ---------------------------------------------------------------- rbx_grant_audit: the runner (server Script)
+GRANT_MARK = "MIFGRANT"
+GRANT_RUNNER = LU.with_emitter(r'''-- One fresh profile per product. The grant itself runs in the play server.
+local RunService = game:GetService("RunService")
+if not RunService:IsStudio() or not RunService:IsServer() or not RunService:IsRunning() then return end
+local HttpService = game:GetService("HttpService")
+local folder = script.Parent
+local MARK = folder:GetAttribute("Mark") or "MIFGRANT"
+local t0 = os.clock()
+--@emitfn
+''' + _HELPERS + r'''
+local clones, loaded = {}, {}
+local function read(spec)
+	local mod = find(spec.module)
+	local path = table.concat(spec.module, ".")
+	assert(mod and mod:IsA("ModuleScript"), "check the ModuleScript path " .. path)
+	if loaded[mod] == nil then
+		local clone = mod:Clone()
+		assert(clone, "could not clone " .. path .. ", check Archivable")
+		table.insert(clones, clone)
+		clone.Parent = mod.Parent
+		loaded[mod] = require(clone)
+	end
+	local value = loaded[mod]
+	for key in string.gmatch(spec.key or "", "[^.]+") do
+		assert(type(value) == "table" and value[key] ~= nil, "check the key " .. spec.key .. " in " .. path)
+		value = value[key]
+	end
+	return value
+end
+
+-- Keep shared subtables shared within one profile, but never between products.
+local function copy(v, seen)
+	if type(v) ~= "table" then
+		assert(type(v) == "string" or type(v) == "boolean" or type(v) == "number",
+			"use a profile default containing only plain data")
+		return v
+	end
+	assert(getmetatable(v) == nil, "use plain tables without metatables for the profile default")
+	if seen[v] then return seen[v] end
+	local out = {}
+	seen[v] = out
+	for k, x in pairs(v) do
+		assert(type(k) == "string" or type(k) == "number", "use string or numeric profile keys")
+		out[k] = copy(x, seen)
+	end
+	return out
+end
+
+local function segment(k)
+	if type(k) == "number" then return "[" .. tostring(k) .. "]" end
+	assert(type(k) == "string" and k ~= "", "use nonempty string or numeric profile keys")
+	-- A literal dot in one key must not look like a permitted subtree.
+	return (string.gsub(k, "[%%%.%*%[]", function(c) return string.format("%%%02X", string.byte(c)) end))
+end
+local function field(v)
+	if type(v) == "table" then return "<table>" end
+	if v == nil then return { missing = true } end
+	return plain(v)
+end
+local function diff(before, after, path, changes, active)
+	local b, a = type(before) == "table", type(after) == "table"
+	local function change()
+		table.insert(changes, { path = path, before = field(before), after = field(after),
+			beforeType = typeof(before), afterType = typeof(after) })
+	end
+	if not b and not a then
+		if typeof(before) ~= typeof(after) or before ~= after then change() end
+		return
+	end
+	local old = if b then before else {}
+	local new = if a then after else {}
+	assert(not active[old] and not active[new], "cyclic profile at " .. path .. ", use an acyclic profile")
+	assert(getmetatable(new) == nil, "cannot compare a profile with a metatable at " .. path)
+	active[old], active[new] = true, true
+	-- A new or removed branch is reported by its leaves. Empty branches and scalar/table swaps need their own row.
+	if b ~= a and ((before ~= nil and after ~= nil) or (next(old) == nil and next(new) == nil)) then
+		change()
+	end
+	local prefix = if path == "" then "" else path .. "."
+	for k, v in pairs(old) do
+		diff(v, rawget(new, k), prefix .. segment(k), changes, active)
+	end
+	for k, v in pairs(new) do
+		if rawget(old, k) == nil then diff(nil, v, prefix .. segment(k), changes, active) end
+	end
+	active[old], active[new] = nil, nil
+end
+
+local function audit()
+	local cfg = HttpService:JSONDecode(folder:GetAttribute("Config"))
+	local catalog = read(cfg.catalog)
+	local grant = read(cfg.grant)
+	local default = if cfg.profile.module then read(cfg.profile) else cfg.profile.value
+	assert(type(catalog) == "table", "catalog must select a table of products")
+	assert(type(grant) == "function", "check grant.function in the grant module")
+	assert(type(default) == "table", "profile must select a default table")
+	local baseline = copy(default, {})
+	local products, rows = {}, {}
+	for key, item in pairs(catalog) do
+		assert(type(key) == "string" or type(key) == "number", "use string or numeric catalog keys")
+		table.insert(products, { key = key, item = item })
+	end
+	local deadline = t0 + cfg.seconds - 2
+	for _, product in ipairs(products) do
+		local row = { product = product.key, changes = {} }
+		table.insert(rows, row)
+		if os.clock() >= deadline then
+			row.error = "not run before the play deadline, raise seconds"
+		else
+			local profile = copy(baseline, {})
+			local values = { profile = profile, item = product.item, key = product.key }
+			local args = {}
+			for i, name in ipairs(cfg.grant.args) do args[i] = values[name] end
+			local untilTime = math.min(deadline, os.clock() + cfg.timeout)
+			local finished, ok, why
+			local worker = task.spawn(function()
+				ok, why = pcall(grant, table.unpack(args, 1, #cfg.grant.args))
+				finished = os.clock()
+			end)
+			while not finished and os.clock() < untilTime do task.wait() end
+			if not finished or finished > untilTime then
+				if not finished then
+					local cancelled = pcall(task.cancel, worker)
+					if not cancelled then pcall(coroutine.close, worker) end
+				end
+				row.error = "grant timed out, check yielding calls or raise timeout and seconds"
+				row.timedOut = true
+			elseif not ok then
+				row.error = "grant failed: " .. tostring(why)
+			end
+			-- A grant can write fields before it raises or yields.
+			local compared, err = pcall(diff, baseline, profile, "", row.changes, {})
+			if not compared then
+				row.error = (if row.error then row.error .. "; " else "") .. "comparison failed: " .. tostring(err)
+			end
+			table.sort(row.changes, function(x, y) return x.path < y.path end)
+		end
+		row.count = #row.changes
+	end
+	return { total = #products, rows = rows }
+end
+task.wait(1) -- let the probe start capturing Output
+local ok, result = pcall(audit)
+for _, clone in ipairs(clones) do clone:Destroy() end
+emit("result", if ok then result else { error = tostring(result) })
+''')
+
 
 # ---------------------------------------------------------------- rbx_bots: the runner (server Script)
 # Folder attributes: Config (JSON {bots: [{name, at, rig, walkSpeed?, health?, attributes?, steps}], watch: [[path]],
@@ -524,6 +674,124 @@ def _stage_run(folder_name, config, mark, scripts, probe):
 
 def _probe_brief(r):
     return {k: r.get(k) for k in ("ok", "error", "refusedRule", "endedEarly", "recovered", "run") if k in r}
+
+
+def _grant_source(value, where):
+    spec = {"module": value} if isinstance(value, str) else value
+    if not isinstance(spec, dict) or set(spec) - {"module", "key"}:
+        return None, "%s is a ModuleScript path or {module, key}" % where
+    parts, err = _check_path(spec.get("module"), where + ".module")
+    if err:
+        return None, err
+    key = spec.get("key")
+    if "key" in spec and (not isinstance(key, str) or not all(key.split("."))):
+        return None, "%s.key is a nonempty dotted key into the module's table" % where
+    return {"module": parts, "key": key or ""}, None
+
+
+def _profile_data(v):
+    if isinstance(v, dict):
+        return all(isinstance(k, str) and k and _profile_data(x) for k, x in v.items())
+    if isinstance(v, list):
+        return all(_profile_data(x) for x in v)
+    return isinstance(v, (str, bool)) or _num(v)
+
+
+def _grant_rows(result, allow):
+    """Judge the complete set of changes here so the allowlist never hides a field from the report."""
+    if not isinstance(result, dict):
+        return [], ["no grant report, check the play server's Output and raise seconds"]
+    if result.get("error"):
+        return [], ["grant audit failed: %s" % result["error"]]
+    total = result.get("total")
+    rows = result.get("rows")
+    if rows == {}:
+        rows = []
+    if not isinstance(rows, list) or type(total) is not int or total < 0 or total != len(rows):
+        return [], ["incomplete grant report, check the catalog and play server's Output"]
+    if not rows:
+        return [], ["the catalog is empty, check catalog.module and its key"]
+    exact = set(allow)
+    prefixes = tuple(p[:-1] for p in allow if p.endswith(".*"))
+    seen, problems = set(), []
+    for row in rows:
+        if not isinstance(row, dict) or type(row.get("product")) not in (str, int, float):
+            return [], ["a grant row has no product, check the play server's Output"]
+        product = row["product"]
+        if product in seen:
+            return [], ["duplicate grant row for %s, check the play server's Output" % product]
+        seen.add(product)
+        changes = row.get("changes")
+        if changes == {}:
+            changes = []
+        if (not isinstance(changes, list) or type(row.get("count")) is not int or row["count"] != len(changes)
+                or not all(isinstance(c, dict) and isinstance(c.get("path"), str) and c["path"]
+                           and "before" in c and "after" in c and "beforeType" in c and "afterType" in c
+                           for c in changes)):
+            return [], ["incomplete changes for %s, check the play server's Output" % product]
+        outside = [c["path"] for c in changes if c["path"] not in exact and not c["path"].startswith(prefixes)]
+        failed = bool(row.get("error") or row.get("timedOut"))
+        row.update(changes=changes, outside=outside, unchanged=not changes and not failed)
+        if failed:
+            problems.append("%s: %s" % (product, row.get("error") or "grant timed out"))
+        if outside:
+            problems.append("%s changed fields outside allow: %s" % (product, ", ".join(outside)))
+    return rows, problems
+
+
+@_tool
+def rbx_grant_audit(catalog: Union[str, Dict[str, str]], grant: Dict[str, Union[str, List[str]]],
+                    profile: Union[str, Dict[str, Any]], allow: List[str], seconds: float = 20,
+                    timeout: float = 1) -> dict:
+    "Roblox Studio: run every catalog grant on a fresh profile in a play session and report changes outside allow. The grant runs for real. Use an isolated test copy with live store access disabled."
+    cat, err = _grant_source(catalog, "catalog")
+    if err:
+        return _no(err)
+    if not isinstance(grant, dict) or set(grant) - {"module", "function", "args"}:
+        return _no("grant is {module, function, args}, with args such as ['profile', 'item']")
+    fn = grant.get("function")
+    if not isinstance(fn, str) or not re.fullmatch(r"[A-Za-z_]\w*(\.[A-Za-z_]\w*)*", fn):
+        return _no("grant.function is a function name or dotted key such as Shop.apply")
+    source, err = _grant_source({"module": grant.get("module"), "key": fn}, "grant")
+    if err:
+        return _no(err)
+    args = grant.get("args", ["profile", "item"])
+    if (not isinstance(args, list) or not 2 <= len(args) <= 3 or "profile" not in args
+            or not all(a in ("profile", "item", "key") for a in args) or len(set(args)) != len(args)):
+        return _no("grant.args lists profile and item or key in call order, each at most once")
+    source["args"] = args
+    if isinstance(profile, dict) and "module" not in profile:
+        if not _profile_data(profile):
+            return _no("profile is a plain table with nonempty keys, finite numbers and no nulls")
+        default = {"value": profile}
+    else:
+        default, err = _grant_source(profile, "profile")
+        if err:
+            return _no(err)
+    if not isinstance(allow, list) or not all(
+            isinstance(p, str) and re.fullmatch(r"[^.*]+(?:\.[^.*]+)*(?:\.\*)?", p) for p in allow):
+        return _no("allow is a list of field paths such as Coins or Cosmetics.*, with * only at the end after a dot")
+    if not _num(seconds, 5, 120) or not _num(timeout, 0.05, seconds - 3):
+        return _no("seconds is 5-120 for the play session, timeout is 0.05 to seconds minus 3 per grant")
+    cfg = {"catalog": cat, "grant": source, "profile": default, "seconds": seconds, "timeout": timeout}
+    probe = {"run_mode": True, "seconds": seconds, "timeout": seconds + 120}
+    r, staged, err = _stage_run("MifGrantAudit", cfg, GRANT_MARK, [("GrantRunner", "Server", GRANT_RUNNER)], probe)
+    out = {"staged": staged, "rows": [],
+           "cannotSee": "Only changes to the supplied profile are compared. Store writes, attributes and changes "
+                        "made after the grant returns are not observed."}
+    if r is None:
+        return dict(out, ok=False, ran=False, error=err)
+    out["probe"] = _probe_brief(r)
+    results = DL.marked(r, GRANT_MARK).get("result") or []
+    rows, problems = _grant_rows(results[0] if len(results) == 1 else None, allow)
+    out["rows"] = rows
+    if err:
+        problems.append(err)
+    if not r.get("ok") or r.get("endedEarly"):
+        problems.append("play probe failed or ended early: %s" % (r.get("error") or "check the server's Output"))
+    if problems:
+        return dict(out, ok=False, error="; ".join(problems))
+    return dict(out, ok=True)
 
 
 @_tool

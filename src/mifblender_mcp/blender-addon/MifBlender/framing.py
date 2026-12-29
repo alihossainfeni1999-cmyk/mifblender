@@ -43,39 +43,56 @@ def send_json_message(sock: socket.socket, payload) -> None:
     sock.sendall(pack_json_message(payload))
 
 
-def recv_exact(sock: socket.socket, n: int, deadline=None) -> bytes:
+def recv_exact(sock: socket.socket, n: int, deadline=None, progress=None) -> bytes:
     """Read exactly n bytes or raise. A short recv is normal on TCP, not an error.
 
     Into one preallocated buffer (FOUND 2026-11-22: `buf += chunk` on bytes copied the whole buffer per chunk, so a
     64 MiB frame read in 64 KiB chunks moved about 32 GB). `deadline` is a time.monotonic() second the WHOLE read
     must end by - a per-recv timeout alone lets a client that drips one byte a second hold the socket forever, which
     is what a caller that has not shown its token yet must never be able to do. Past it, socket.timeout."""
-    buf = bytearray(n)
+    # A select loop can resume this very same read when more bytes arrive.
+    saved = progress.pop("read", None) if progress is not None else None
+    buf, got = saved if saved is not None else (bytearray(n), 0)
     view = memoryview(buf)
-    got = 0
     while got < n:
         if deadline is not None:
             left = deadline - time.monotonic()
             if left <= 0:
                 raise socket.timeout("frame not read by its deadline (%d of %d bytes)" % (got, n))
-            sock.settimeout(left)
-        count = sock.recv_into(view[got:], n - got)
+            if progress is None:
+                sock.settimeout(left)
+        try:
+            count = sock.recv_into(view[got:], n - got)
+        except BlockingIOError:
+            if progress is not None:
+                progress["read"] = (buf, got)
+            raise
         if not count:
             raise ConnectionError("socket closed mid-frame (%d of %d bytes)" % (got, n))
         got += count
     return bytes(buf)
 
 
-def receive_framed_bytes(sock: socket.socket, timeout=None, deadline=None, max_bytes=MAX_MESSAGE_BYTES) -> bytes:
-    """One frame's body. `deadline` bounds the whole frame (see recv_exact); `max_bytes` lowers the cap for a frame
-    read before its sender is known."""
-    if timeout is not None:
+def receive_framed_bytes(sock: socket.socket, timeout=None, deadline=None, max_bytes=MAX_MESSAGE_BYTES,
+                         progress=None) -> bytes:
+    """One frame's body. `deadline` bounds the whole frame and `max_bytes` can lower the cap.
+    Pass a per-frame dict as progress for a nonblocking read. On BlockingIOError, resume with the same dict."""
+    if progress is not None:
+        sock.setblocking(False)
+    elif timeout is not None:
         sock.settimeout(timeout)
-    header = recv_exact(sock, HEADER_SIZE, deadline)
-    (length,) = struct.unpack(HEADER_FORMAT, header)
-    if length <= 0 or length > min(max_bytes, MAX_MESSAGE_BYTES):
-        raise ValueError("invalid frame length: %d (cap %d)" % (length, min(max_bytes, MAX_MESSAGE_BYTES)))
-    return recv_exact(sock, length, deadline)
+    length = progress.get("length") if progress is not None else None
+    if length is None:
+        header = recv_exact(sock, HEADER_SIZE, deadline, progress)
+        (length,) = struct.unpack(HEADER_FORMAT, header)
+        if length <= 0 or length > min(max_bytes, MAX_MESSAGE_BYTES):
+            raise ValueError("invalid frame length: %d (cap %d)" % (length, min(max_bytes, MAX_MESSAGE_BYTES)))
+        if progress is not None:
+            progress["length"] = length
+    body = recv_exact(sock, length, deadline, progress)
+    if progress is not None:
+        progress.clear()
+    return body
 
 
 def receive_framed_json(sock: socket.socket, timeout=None, deadline=None, max_bytes=MAX_MESSAGE_BYTES):

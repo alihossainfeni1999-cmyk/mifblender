@@ -310,7 +310,11 @@ class Script:
         return j, "".join(x.text for x in self.toks[i:j])
 
     def _fn_name(self, i):
-        """function a.b:c( -> ("a.b:c", "a.b"); an anonymous function -> (None, None)."""
+        """Read a function's declared name or the member it is assigned to."""
+        if self.is_(i - 1, "=", "op") and self.is_(i - 3, ".", "op"):
+            _s, chain = self.chain_back(i - 2)
+            if chain and "." in chain:
+                return chain, chain.rsplit(".", 1)[0]
         j, chain = self.chain_fwd(i + 1)
         if chain is None:
             return None, None
@@ -487,9 +491,10 @@ class Script:
                 and self.toks[k - 1].kind == "op")
 
     def is_definition(self, k):
-        """Token k (a member name) is the name of a function being defined: function a.b:k("""
+        """Recognise function a.b:k(...), function a.b.k(...) and a.b.k = function(...)."""
         s, _c = self.chain_back(k)
-        return s is not None and s > 0 and self.is_(s - 1, "function", "kw")
+        return s is not None and (self.is_(s - 1, "function", "kw")
+                                  or (self.is_(k + 1, "=", "op") and self.is_(k + 2, "function", "kw")))
 
     def uses_datastore(self):
         return any(t.kind == "name" and t.text in ("DataStoreService",) + DS_GETTERS for t in self.toks) or \
@@ -509,16 +514,12 @@ def _standins(sc):
             owners.setdefault(nd.owner, {"line": sc.toks[nd.start].line, "methods": [], "bodies": []})
             owners[nd.owner]["methods"].append(meth)
             owners[nd.owner]["bodies"].append(nd)
-    # a.GetAsync = function ... ; { GetAsync = function ... }
+    # A table constructor's fields have no owner in the function name.
     for k, tk in enumerate(sc.toks):
         if tk.kind == "name" and tk.text in DS_METHODS + DS_GETTERS and sc.is_(k + 1, "=", "op") \
-                and sc.is_(k + 2, "function", "kw"):
+                and sc.is_(k + 2, "function", "kw") and not sc.is_(k - 1, ".", "op"):
             fn = next((nd for nd in sc.nodes if nd.kind == "function" and nd.start == k + 2), None)
-            owner = None
-            if k >= 2 and sc.is_(k - 1, ".", "op"):
-                _s, owner = sc.chain_back(k - 2)
-            else:
-                owner = _constructor_owner(sc, k)
+            owner = _constructor_owner(sc, k)
             if owner and fn is not None:
                 owners.setdefault(owner, {"line": tk.line, "methods": [], "bodies": []})
                 owners[owner]["methods"].append(tk.text)
@@ -868,7 +869,7 @@ def check(sources):
         grew = False
         for sc in scripts:
             for k, tk in enumerate(sc.toks):
-                if tk.kind != "name" or tk.text not in factories or not sc.is_(k + 1, "(", "op"):
+                if tk.kind != "name" or tk.text not in factories or not sc.is_(k + 1, "(", "op") or sc.is_definition(k):
                     continue
                 fn = sc.enclosing_function(k)
                 if fn is None or not fn.name or fn.end is None:
@@ -917,9 +918,7 @@ def check(sources):
         # stand-ins (TS.is_test_path), not the place's choice, and are left out
         if factories and not TS.is_test_path(sc.path.split(".")):
             for k, tk in enumerate(sc.toks):
-                if tk.kind != "name" or tk.text not in factories or not sc.is_(k + 1, "(", "op"):
-                    continue
-                if sc.t(k - 1) is not None and sc.toks[k - 1].text == "function":
+                if tk.kind != "name" or tk.text not in factories or not sc.is_(k + 1, "(", "op") or sc.is_definition(k):
                     continue
                 fn = sc.enclosing_function(k)
                 if fn is not None and fn.name and re.split(r"[.:]", fn.name)[-1] in factories \

@@ -19,6 +19,7 @@ import bpy
 import mathutils
 
 from . import drawcheck
+from .ops_common import own_layers
 from .ops_common import (MifOpError, check_output_path, finite_float, finite_floats, get_object, reject_unknown, remove_objects, rnd,
                          require_editable, take, take_bool, take_float, take_int)
 
@@ -441,7 +442,72 @@ def op_set_sun_position(params):
 # --------------------------------------------------------------------------------------------- render_viewport
 
 _RV_KEYS = ("filePath", "folder", "frameStart", "frameEnd", "frameStep", "camera", "shading", "colorType", "resolutionX",
-            "resolutionY", "percentage", "overlays", "silhouette", "noGpu")
+            "resolutionY", "percentage", "overlays", "silhouette", "noGpu", "waitForShaders")
+_RV_SHADINGS = ("SOLID", "WIREFRAME", "MATERIAL", "RENDERED")
+
+
+def _rv_view_setup(space, overlays, params, shading, ctype, undo, tail):
+    """The 3D View set for a Viewport Render - through the scene camera, its overlays, the shading asked for - each value's
+    old one kept in undo first."""
+    r3d = space.region_3d
+    wanted = [(space.shading, "type", shading if params.get("shading") is not None else space.shading.type),
+              (space.overlay, "show_overlays", overlays), (r3d, "view_perspective", "CAMERA"),
+              (space, "use_local_camera", False)]
+    if params.get("colorType") is not None:
+        wanted.append((space.shading, "color_type", ctype))
+    for holder, attr, value in wanted:
+        undo.append((holder, attr, getattr(holder, attr)))
+        try:
+            setattr(holder, attr, value)
+        except TypeError as exc:
+            raise MifOpError("%s %r: %s. %s" % ("colorType" if attr == "color_type" else attr, value, exc, tail))
+
+
+def _rv_pixels(path):
+    """A written frame's pixels, or None when it does not load."""
+    import numpy as np   # noqa: PLC0415
+    try:
+        im = bpy.data.images.load(path, check_existing=False)
+    except RuntimeError:
+        return None
+    try:
+        px = np.empty(len(im.pixels), dtype=np.float32)
+        im.pixels.foreach_get(px)
+        return px
+    finally:
+        bpy.data.images.remove(im)
+
+
+def _rv_same_neighbours(paths):
+    """The indices of the frames whose every pixel is the previous frame's."""
+    out, last = [], None
+    for i, p in enumerate(paths):
+        px = _rv_pixels(p)
+        if px is not None and last is not None and px.shape == last.shape and (px == last).all():
+            out.append(i)
+        last = px
+    return out
+
+
+def _rv_settle(draw, path, limit, shading):
+    """Draw until the picture stops changing: three draws in a row alike, half a second apart. Shaders compile on other
+    threads while this waits."""
+    if shading not in ("MATERIAL", "RENDERED"):
+        return {"draws": 0, "seconds": 0.0, "settled": True, "note": "%s shading compiles no material" % shading}
+    t0, last, alike, n = time.time(), None, 0, 0
+    while time.time() - t0 < limit:
+        draw()
+        n += 1
+        px = _rv_pixels(path)
+        # RENDERED never repeats a pixel exactly while samples add up: within 2 of 255 is alike
+        alike = alike + 1 if (px is not None and last is not None and px.shape == last.shape
+                              and float(abs(px - last).max()) <= 2.0 / 255) else 0
+        last = px
+        if alike >= 2:
+            return {"draws": n, "seconds": round(time.time() - t0, 2), "settled": True}
+        time.sleep(0.5)
+    return {"draws": n, "seconds": round(time.time() - t0, 2), "settled": False,
+            "note": "the picture still changed after %g s" % limit}
 
 
 def op_render_viewport(params):
@@ -458,11 +524,16 @@ def op_render_viewport(params):
       frameStep (int)       with folder: every Nth frame of the range, from frameStart (default 1); the reply's
                             framesRendered lists the frame numbers written
       camera (str)          default the scene camera
-      shading (str)         SOLID (default) | WIREFRAME - the UI route uses the viewport's own shading; headless draws
-                            WIREFRAME's edges with a temporary Wireframe modifier on each visible mesh (a Workbench
+      shading (str)         UI route: SOLID | WIREFRAME | MATERIAL | RENDERED for this render, default the viewport's own.
+                            Headless: SOLID (default) | WIREFRAME, and it draws WIREFRAME's edges with a temporary Wireframe modifier on each visible mesh (a Workbench
                             render has no wire overlay), removed after
     A frame of one flat colour is listed in blankFrames, and when every frame is, the call is refused.
-      colorType (str)       MATERIAL (default) | OBJECT | SINGLE | TEXTURE | VERTEX | RANDOM
+      colorType (str)       MATERIAL | OBJECT | SINGLE | TEXTURE | VERTEX | RANDOM (headless default MATERIAL, UI route the
+                            viewport's own)
+      waitForShaders        UI route, MATERIAL or RENDERED: true, or seconds (up to 600; true is 120) - the first frame is
+                            drawn again until it stops changing before the rest are, so none is taken while EEVEE still
+                            compiles. The reply's shaderWait {draws, seconds, settled} says how that went. Without it,
+                            placeholderSuspected is true when frames next to each other came out identical
       resolutionX, resolutionY, percentage   default the scene's
       overlays (bool)       UI route: draw overlays (bones, outlines) - default false. Headless has no overlays to draw:
                             the reply says so in overlaysNote rather than leaving true looking honored
@@ -515,8 +586,15 @@ def op_render_viewport(params):
         raise MifOpError("a silhouette is one flat colour per object, so shading, colorType and overlays would change "
                          "nothing - pass silhouette alone. %s" % tail)
     shading = str(take(params, "shading", default="SOLID", kind=str)).upper()
+    if shading not in _RV_SHADINGS:
+        raise MifOpError("shading is one of %s, got %r. %s" % (", ".join(_RV_SHADINGS), params.get("shading"), tail))
     want_overlays = take_bool(params, "overlays", default=False)
     ctype = str(take(params, "colorType", default="MATERIAL", kind=str)).upper()
+    wait_raw = params.get("waitForShaders")
+    if wait_raw is not None and not isinstance(wait_raw, bool) and (not isinstance(wait_raw, (int, float))
+                                                                    or not 0 < wait_raw <= 600):
+        raise MifOpError("waitForShaders is true, false or seconds up to 600, got %r. %s" % (wait_raw, tail))
+    wait_s = 120.0 if wait_raw is True else float(wait_raw or 0)
     r = sc.render
     saved = {"engine": r.engine, "camera": sc.camera, "x": r.resolution_x, "y": r.resolution_y,
              "pct": r.resolution_percentage, "fp": r.filepath, "fmt": r.image_settings.file_format,
@@ -534,7 +612,11 @@ def op_render_viewport(params):
                 win, view3d = w, area
                 break
     route = "viewport" if view3d is not None and sil is None else "workbench"
+    if route == "workbench" and shading in ("MATERIAL", "RENDERED"):
+        raise MifOpError("shading %s is drawn by a 3D View, and this render has none (%s) - render_still renders the materials "
+                         "and lights. %s" % (shading, "headless" if bpy.app.background else "no window shows one", tail))
     instead = None
+    view_undo, shader_wait = [], None
     if route == "workbench" and not drawcheck.can_draw():
         if no_gpu == "refuse":
             raise drawcheck.refusal("the engine BLENDER_WORKBENCH", tail)
@@ -573,29 +655,39 @@ def op_render_viewport(params):
                 drawcheck.use_cycles(sc, flat_undo)
                 if sil is None:
                     cycles_flat_look(sc, flat_undo, ctype)
+        if route == "viewport":                # before the silhouette makes anything: a value the view refuses ends the call here
+            _rv_view_setup(view3d.spaces.active, want_overlays, params, shading, ctype, view_undo, tail)
         if sil is not None:
             sil_reply = silhouette_apply(sc, sil, sil_undo)
         for f, p in zip(frames, paths):
             sc.frame_set(f)
             r.filepath = p
             if route == "viewport":
-                space = view3d.spaces.active
-                keep = space.overlay.show_overlays
-                space.overlay.show_overlays = want_overlays
+                # THE VIEW ITSELF IS DRAWN (found 2026-12-25): view_context false draws with the SCENE's own display shading,
+                # so a viewport in Material Preview came out as grey solid frames (0.325 on every surface, frame 1 the same
+                # as frame 150), whatever the view showed. It looks through the camera for the render and is put back.
                 region = next(rg for rg in view3d.regions if rg.type == "WINDOW")
-                try:
+
+                def draw():
                     with bpy.context.temp_override(window=win, screen=win.screen, area=view3d, region=region):
-                        bpy.ops.render.opengl(write_still=True, view_context=False)
-                finally:
-                    space.overlay.show_overlays = keep
+                        bpy.ops.render.opengl(write_still=True, view_context=True)
+                if wait_s and shader_wait is None:
+                    shader_wait = _rv_settle(draw, p, wait_s, view3d.spaces.active.shading.type)
+                draw()
             else:
                 bpy.ops.render.render(write_still=True)
             if os.path.isfile(p) and os.path.getmtime(p) >= t0 - 1:
                 written.append(p)
                 written_frames.append(f)
     finally:
+        from .ops_render import _samples_in_use, render_device        # noqa: PLC0415 - read before the engine goes back
+        drew = {"engine": "viewport" if route == "viewport" else sc.render.engine,
+                "samples": None if route == "viewport" else _samples_in_use(sc)[0], "device": render_device(sc)}
         sil_failed = review_restore(sil_undo)
         review_restore(flat_undo)
+        view_drawn = [(h, a, getattr(h, a)) for h, a, _v in view_undo]
+        for holder, attr, value in reversed(view_undo):
+            setattr(holder, attr, value)
         _rv_remove_wire(temp_wire)
         if route == "workbench" and "shading" in saved:
             disp = sc.display.shading
@@ -618,7 +710,21 @@ def op_render_viewport(params):
                                          "no window of this session shows a 3D View: a Workbench render with solid "
                                          "shading stands in for the viewport. Open a 3D View for the viewport route"),
            "frames": len(frames), "framesWritten": len(written), "files": written[:20], "camera": cam.name,
-           "seconds": round(secs, 3), "secondsPerFrame": round(secs / max(len(frames), 1), 4)}
+           "seconds": round(secs, 3), "secondsPerFrame": round(secs / max(len(frames), 1), 4), **drew}
+    if route == "viewport":
+        out["shading"] = drawn_as = next((s for h, a, s in view_drawn if a == "type"), None)
+        if shader_wait is not None:
+            out["shaderWait"] = shader_wait
+        # FRAMES THAT CAME OUT THE SAME (found 2026-12-10: frames 1 and 150 identical and the reply said ok)
+        same = _rv_same_neighbours(written) if drawn_as in ("MATERIAL", "RENDERED") and len(written) > 1 else []
+        if same:
+            out["identicalFrames"] = [written_frames[i] for i in same[:100]]
+            out["identicalFrameCount"] = len(same)
+        out["placeholderSuspected"] = bool(same) and not (shader_wait or {}).get("settled")
+        if out["placeholderSuspected"]:
+            out["warning"] = ("%d frame(s) are identical to the one before: nothing moves there, or the shaders were still "
+                              "compiling and a placeholder was drawn - waitForShaders true draws until they are ready"
+                              % len(same))
     if instead is not None:
         out.update(instead, routeNote="no graphics driver here: Cycles on the CPU draws each surface in its plain colour")
     if folder is not None:
@@ -630,7 +736,8 @@ def op_render_viewport(params):
         out["overlaysNote"] = ("overlays were not drawn: headless has no viewport, and the Workbench render that stands in "
                                "for it has no overlays. A session with a 3D View draws them.")
     if len(written) != len(frames):
-        out["warning"] = "%d of %d frames reached disk" % (len(written), len(frames))
+        msg = "%d of %d frames reached disk" % (len(written), len(frames))
+        out["warning"] = out["warning"] + "; " + msg if out.get("warning") else msg
     if sil_reply is not None:
         out["silhouette"] = dict(sil_reply, sceneRestored=sil_failed == 0)
     if temp_wire or shading == "WIREFRAME" and route == "workbench":
@@ -983,8 +1090,7 @@ def _clay_wire(sc, plan, undo):
         nt.links.new(_emission(nt, plan["wire"]).outputs[0], mix.inputs[2])
         shader = mix.outputs[0]
     nt.links.new(shader, out.inputs["Surface"])
-    for vl in sc.view_layers:
-        _set(undo, vl, "material_override", mat)
+    _override(sc, undo, mat)
     missed = []
     skipped = 0
     if "wire" in mode:
@@ -1038,7 +1144,7 @@ def _flat_shader(nt, out, color_type, shade, rgb=None):
         dot.inputs[1].default_value = (-0.55, 0.45, -0.70)
         dot.operation, level.operation = "DOT_PRODUCT", "MULTIPLY_ADD"
         level.inputs[1].default_value, level.inputs[2].default_value = 0.4, 0.25
-        nt.links.new(geo.outputs["Normal"], turn.inputs[0])
+        nt.links.new(geo.outputs["Normal"], turn.inputs["Vector"])       # by name: 5.3 put LightIndex first
         nt.links.new(turn.outputs[0], dot.inputs[0])
         nt.links.new(dot.outputs["Value"], level.inputs[0])
         nt.links.new(level.outputs[0], em.inputs["Strength"])
@@ -1069,7 +1175,7 @@ def cycles_flat_look(sc, undo, color_type, shade=True):
                 _set(undo, o.material_slots[0], "material", plain)
             else:
                 if o.data not in copies:
-                    copies[o.data] = o.data.copy()
+                    copies[o.data] = own_layers(o.data.copy())
                     copies[o.data].materials.append(plain)
                     undo.append(lambda d=copies[o.data]: bpy.data.batch_remove([d]))
                 _set(undo, o, "data", copies[o.data])
@@ -1295,8 +1401,27 @@ def _raw_view(sc, undo, view):
 
 
 def _override(sc, undo, mat):
+    """One material on everything for this render."""
     for vl in sc.view_layers:
         _set(undo, vl, "material_override", mat)
+    if "EEVEE" not in sc.render.engine or bpy.app.version >= (5, 0, 0):
+        return
+    # EEVEE BEFORE 5.0 IGNORES A VIEW LAYER'S MATERIAL OVERRIDE (measured 2026-12-26 on 3.6.23 and 4.2.23: a red plane with
+    # a green override rendered red; 5.0.1 rendered it green, and nothing between was measured), so clay, flat, normals, objectId and uvChecker drew the scene's own materials and said nothing.
+    # There the material goes into every slot, and into a new one where an object has none, and back out by undo.
+    for o in bpy.data.objects:
+        mats = getattr(o.data, "materials", None)
+        if mats is None or o.type not in ("MESH", "CURVE", "SURFACE", "META", "FONT", "CURVES", "POINTCLOUD") \
+                or o.library is not None:
+            continue
+        if not o.material_slots:
+            if o.data.library is None:
+                mats.append(mat)
+                undo.append(lambda m=mats: m.pop(index=len(m) - 1))
+            continue
+        for slot in o.material_slots:
+            if slot.link == "OBJECT" or o.data.library is None:
+                _set(undo, slot, "material", mat)
 
 
 def _pixel(rgb):
@@ -1396,8 +1521,11 @@ def _debug_mode(sc, plan, undo):
         if plan.get("normalSpace") == "camera":
             vt = nt.nodes.new("ShaderNodeVectorTransform")
             vt.vector_type, vt.convert_from, vt.convert_to = "NORMAL", "WORLD", "CAMERA"
-            nt.links.new(geo.outputs["Normal"], vt.inputs[0])
+            nt.links.new(geo.outputs["Normal"], vt.inputs["Vector"])
             nt.links.new(vt.outputs[0], ma.inputs[0])
+            # THE SHADER'S CAMERA SPACE LOOKS DOWN +Z, so a surface facing the lens is -Z there and came out with blue 0
+            # (measured 2026-12-25 on 5.2.1; it had been tested offline only). Turned round, +Z faces the lens as said.
+            ma.inputs[1].default_value = (0.5, 0.5, -0.5)
         else:
             nt.links.new(geo.outputs["Normal"], ma.inputs[0])
         em = nt.nodes.new("ShaderNodeEmission")

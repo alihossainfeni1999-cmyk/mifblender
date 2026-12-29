@@ -119,6 +119,47 @@ def check(call, obj):
         return {"ok": False, "error": "the preflight failed: %r" % (exc,)}
 
 
+def check_set(call, objects, tolerance=None):
+    """The parts of ONE item checked together: {ok, pass, parts [{object, pass, failed, triangles}], triangles {total, each},
+    watertightTogether {pass, ...}, failed}. A recolourable part is open where the next one begins, so `watertight` alone
+    failed every part of a closed item (found 2026-12-02): here a part's open border is a fault only when no other part's
+    border meets it (mesh_quality closedTogether). Non-manifold and loose edges still fail the part itself."""
+    try:
+        if not isinstance(objects, (list, tuple)) or len(objects) < 2 or not all(isinstance(o, str) and o for o in objects) \
+                or len(set(objects)) != len(objects):
+            return {"ok": False, "ran": False, "error": "objects is a list of two or more different mesh names, the parts of "
+                                                        "one item (one mesh: object)"}
+        parts, failed = [], []
+        for name in objects:
+            one = check(call, name)
+            if not one.get("ok"):
+                return one
+            bad = list(one["failed"])
+            wt = one["checks"]["watertight"]["measured"]
+            if "watertight" in bad and wt["nonManifoldEdges"] == wt["boundaryEdges"] and wt["looseEdges"] == 0:
+                bad.remove("watertight")         # open edges alone: the set answers for those (gameReady counts one as non-manifold)
+            elif "watertight" in bad and wt["nonManifoldEdges"] == 0 and wt["looseEdges"] == 0:
+                bad.remove("watertight")
+            parts.append({"object": name, "pass": not bad, "failed": bad, "triangles": one["checks"]["triangles"]["measured"],
+                          "openEdges": wt["boundaryEdges"], "measured": {k: one["checks"][k]["measured"] for k in bad}})
+            failed += ["%s: %s" % (name, k) for k in bad]
+        q = call("mesh_quality", objects=list(objects), closedTogether=True if tolerance is None else tolerance)
+        if not q.get("ok"):
+            return {"ok": False, "error": "closedTogether: %s" % q.get("error")}
+        together = q["closedTogether"]
+        if not together["closed"]:
+            failed.append("watertightTogether")
+        tris = [p["triangles"] for p in parts]
+        r = RULES["watertight"]
+        return {"ok": True, "pass": not failed, "objects": list(objects), "parts": parts,
+                "triangles": {"total": sum(tris), "each": dict(zip(objects, tris)), "limitEach": RULES["triangles"]["limit"]},
+                "watertightTogether": dict(together, **{"pass": together["closed"], "cite": {
+                    "page": r["page"], "section": r["section"], "says": r["says"]}}),
+                "failed": failed, "limits": LIMITS, "unconfirmed": UNCONFIRMED}
+    except Exception as exc:  # noqa: BLE001 - never raise
+        return {"ok": False, "error": "the preflight failed: %r" % (exc,)}
+
+
 # ------------------------------------------------------------------------------------- headless, inside Blender (L126)
 ADDON_PACKAGE = "MifBlender"
 BLENDER_OPS = ("ops_mesh", "ops_rig")     # mesh_stats and mesh_quality; list_vertex_groups

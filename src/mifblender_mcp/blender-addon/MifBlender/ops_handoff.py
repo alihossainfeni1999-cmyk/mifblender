@@ -1494,7 +1494,7 @@ def op_material_from_maps(params):
       folder (str)        where the per-role files are written: <folder>/<material>/<material>_<role word>.png (each
                           material's own names since 2026-11-16 - every material's maps were basecolor.png, normal.png,
                           and an engine import names a texture asset after its file, so they collided)
-      maps [{file, role, channel?, directX?}]
+      maps [{file, role, channel?, directX?, scale?}]   role smoothness: roughness = 1 - scale x the map
                           role: baseColor | normal | roughness | metallic | ao | alpha | emissive | emissiveMask;
                           channel: RGB (the default for baseColor, normal, emissive) | R | G | B | A (a scalar role's
                           default is R); emissiveMask: a grey mask the glow is the base colour times (Roblox's
@@ -1536,14 +1536,21 @@ def op_material_from_maps(params):
     base_dir = os.path.abspath(bpy.path.abspath(str(params.get("folder") or params.get("directory") or "")))
     plan, seen = [], set()
     for m in maps:
-        extra = set(m) - {"file", "role", "channel", "directX"}
+        extra = set(m) - {"file", "role", "channel", "directX", "scale"}
         if extra:
-            raise MifOpError("a map takes file, role, channel and directX; unknown %s. %s" % (sorted(extra), tail))
+            raise MifOpError("a map takes file, role, channel, directX and scale; unknown %s. %s" % (sorted(extra), tail))
         role = m.get("role")
+        # A GLOSS MAP IS A ROUGHNESS MAP TURNED ROUND (Unity keeps smoothness in an alpha): roughness = 1 - scale x map
+        gloss = role == "smoothness"
+        scale = m.get("scale", 1.0)
+        if m.get("scale") is not None and (not gloss or isinstance(scale, bool) or not isinstance(scale, (int, float))
+                                           or not 0.0 <= scale <= 1.0):
+            raise MifOpError("scale (0 to 1) belongs to a smoothness map, got %r on %s. %s" % (scale, role, tail))
+        role = "roughness" if gloss else role
         # A STRING FIRST: `role not in _MFM_ROLES` hashes the value, and a mapping or a list raised TypeError
         # (unhashable) out of the op - found 2026-10-28 by the version matrix's corrupted-value pass.
         if not isinstance(role, str) or role not in _MFM_ROLES:
-            raise MifOpError("role %r is not one of %s. %s" % (role, ", ".join(_MFM_ROLES), tail))
+            raise MifOpError("role %r is not one of %s, smoothness. %s" % (role, ", ".join(_MFM_ROLES), tail))
         if role in seen:
             raise MifOpError("role '%s' is given twice - one map per input. %s" % (role, tail))
         seen.add(role)
@@ -1564,7 +1571,18 @@ def op_material_from_maps(params):
             raise MifOpError("%s: no file '%s'%s. %s" % (
                 role, src, " (a relative file is read from folder; give an absolute path for one elsewhere)"
                 if raw_file and not os.path.isabs(raw_file) and not raw_file.startswith("//") else "", tail))
-        plan.append((role, ch, m.get("directX") is True, src))
+        if src.lower().endswith(".psd"):
+            # A PAINTED DOCUMENT COMES BACK WITH THE LAYOUT STILL ON (export_uv_layout's .psd): Blender reads the flat
+            # picture inside it, lines included, and they would be baked into the material
+            from . import psd                                        # noqa: PLC0415
+            try:
+                shown = [x["name"] for x in psd.read_layers(src)["layers"] if x["visible"] and x["name"] == psd.UV_LAYER]
+            except (ValueError, IndexError, OSError) as exc:
+                raise MifOpError("%s: '%s' could not be read as a .psd: %s. %s" % (role, src, exc, tail))
+            if shown:
+                raise MifOpError("%s: '%s' still shows its layer '%s', so the texture would carry the UV lines. Hide or "
+                                 "delete that layer, save, and call again. %s" % (role, src, psd.UV_LAYER, tail))
+        plan.append((role, ch, m.get("directX") is True or (float(scale) if gloss else False), src))
     if "emissiveMask" in seen and "baseColor" not in seen:
         raise MifOpError("emissiveMask glows the base colour times the mask, and no baseColor map is given. %s" % tail)
     if "emissiveMask" in seen and "emissive" in seen:
@@ -1630,8 +1648,11 @@ def op_material_from_maps(params):
                     done = ("already written to the staging folder, which is removed: %s; the old maps in '%s' are "
                             "untouched" % ([r["file"] for r in written], folder) if written else tail)
                     raise MifOpError("%s reads channel %s of '%s', which has %d channel(s). %s" % (role, ch, src, n, done))
-                rgba[..., 0] = rgba[..., 1] = rgba[..., 2] = px[..., k]
+                one = px[..., k]
                 how = "channel %s split out" % ch
+                if dx is not False and role == "roughness":
+                    one, how = 1.0 - dx * one, how + ", smoothness x %g turned into roughness" % dx
+                rgba[..., 0] = rgba[..., 1] = rgba[..., 2] = one
             new = bpy.data.images.new(prefix + _MFM_ROLES[role], w, h, alpha=False)
             try:
                 set_data_colorspace(new.colorspace_settings)

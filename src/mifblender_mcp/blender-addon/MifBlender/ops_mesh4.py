@@ -25,13 +25,14 @@ mesh, not off the plan. convex_decompose cuts closed copies of the mesh in a BMe
 """
 import heapq
 import math
+import random
 
 import bmesh
 import bpy
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
 
-from .ops_common import (MifOpError, edit_mode_stale, finite_floats, finite_int, get_object, mesh_counts,
+from .ops_common import (MifOpError, edit_mode_stale, face_selection, finite_floats, loose_part_labels, finite_int, get_object, mesh_counts,
                          reject_unknown, remove_objects, require_editable, rnd, shared_data_note, take, take_bool,
                          take_float, take_int)
 
@@ -923,7 +924,9 @@ def op_select_by_attribute(params):
 
 # ----------------------------------------------------------------------------------------------------- interior faces
 
-REMOVE_INTERIOR_FACES_PARAMS = ("object", "name", "rays", "samples", "dryRun", "limit")
+REMOVE_INTERIOR_FACES_PARAMS = ("object", "name", "rays", "samples", "dryRun", "limit", "protect", "openings")
+_HIDDEN_RECHECK_RAYS = 4096     # design choice: a face no ray leaves gets this many more, each from its own point of the face
+_HULL_SKIN = 0.01               # design choice: within this share of the mesh's diagonal of its convex hull is "on the hull"
 # Rays closer than this to a face's own plane are skipped (design choice: a grazing ray starts inside the face's
 # neighbours as often as outside them).
 _GRAZING = 0.02
@@ -940,39 +943,122 @@ def _sphere_dirs(n):
     return out
 
 
-def _hidden_faces(me, rays, samples):
-    """(indices of the faces no ray from outside reaches, rays cast). A face is seen when a ray leaving one of its
-    sample points, either side, meets nothing of the mesh."""
+def _hidden_faces(me, rays, samples, skip=frozenset(), clear=frozenset()):
+    """(indices of the faces no ray from outside reaches, rays cast, faces the second look saved). A face is seen when a
+    ray leaving one of its sample points, either side, meets nothing of the mesh. Its own normal is tried first, and a
+    face still hidden gets a second look of _HIDDEN_RECHECK_RAYS rays in as many directions, each from another point of
+    the face. Directions, found 2026-12-08: 64 threaded no ray out of a 6.5 mm groove, a lamp recess and a tight fillet of
+    an outer shell. Points, found 2026-12-26 on recorded generated meshes: a wide face partly under another part has every
+    one of its few sample points covered, and up to a third of the flagged faces showed beside the part on them. `skip`
+    faces are not tested; `clear` faces (glass) block no ray."""
     verts = _coords(me)
     polys = [list(p.vertices) for p in me.polygons]
-    tree = BVHTree.FromPolygons(verts, polys, all_triangles=False, epsilon=0.0)
+    solid = [vs for i, vs in enumerate(polys) if i not in clear] if clear else polys
+    tree = BVHTree.FromPolygons(verts, solid, all_triangles=False, epsilon=0.0)
     lo = Vector([min(v[k] for v in verts) for k in range(3)])
     hi = Vector([max(v[k] for v in verts) for k in range(3)])
     diag = (hi - lo).length or 1.0
     eps = diag * 1e-5
     reach = diag * 4.0
-    dirs = _sphere_dirs(rays)
-    hidden, cast = [], 0
-    for p in me.polygons:
+    cast = 0
+
+    def look(p, dirs):
+        nonlocal cast
         n = p.normal
         ctr = Vector(p.center)
         pts = [ctr] + [ctr.lerp(verts[v], 0.5) for v in list(p.vertices)[:max(0, samples - 1)]]
-        seen = False
         for q in pts:
-            for d in dirs:
+            for d in [n, -n] + dirs:
                 s = d.dot(n)
                 if abs(s) < _GRAZING:
                     continue
                 origin = q + n * (eps if s > 0 else -eps) + d * eps
                 cast += 1
                 if tree.ray_cast(origin, d, reach)[0] is None:
-                    seen = True
-                    break
-            if seen:
-                break
-        if not seen:
-            hidden.append(p.index)
-    return hidden, cast
+                    return True
+        return False
+
+    def look_spread(p, dirs):
+        nonlocal cast
+        n = p.normal
+        vs = [verts[v] for v in p.vertices]
+        tris = [(vs[0], vs[k], vs[k + 1]) for k in range(1, len(vs) - 1)]
+        sizes = [(b - a).cross(c - a).length for a, b, c in tris]
+        total = sum(sizes)
+        if total <= 0.0:
+            return False
+        ends = []
+        for size in sizes:
+            ends.append((ends[-1] if ends else 0.0) + size / total)
+        rnd = random.Random(p.index)                         # the same points every call
+        for d in dirs:
+            s = d.dot(n)
+            if abs(s) < _GRAZING:
+                continue
+            u, w, pick = rnd.random(), rnd.random(), rnd.random()   # a triangle by its area, then a point anywhere on it
+            if u + w > 1.0:
+                u, w = 1.0 - u, 1.0 - w
+            a, b, c = tris[next((k for k, e in enumerate(ends) if pick <= e), len(ends) - 1)]
+            cast += 1
+            if tree.ray_cast(a + (b - a) * u + (c - a) * w + n * (eps if s > 0 else -eps) + d * eps, d, reach)[0] is None:
+                return True
+        return False
+    dirs = _sphere_dirs(rays)
+    first = [p.index for p in me.polygons if p.index not in skip and not look(p, dirs)]
+    if not first:
+        return first, cast, 0
+    dirs = _sphere_dirs(_HIDDEN_RECHECK_RAYS)
+    hidden = [i for i in first if not look_spread(me.polygons[i], dirs)]
+    return hidden, cast, len(first) - len(hidden)
+
+
+def _outer_shell_doubts(me, hidden):
+    """What makes a list of hidden faces suspect: how many lie on the largest loose part, which is usually the outer
+    shell, and how many sit on the mesh's convex hull facing out - nothing can cover those but a sheet laid on them."""
+    import numpy as np                                       # noqa: PLC0415
+    edges = np.empty(len(me.edges) * 2, dtype=np.int32)
+    me.edges.foreach_get("vertices", edges)
+    lab = loose_part_labels(len(me.vertices), edges.reshape(-1, 2))
+    part = [int(lab[p.vertices[0]]) for p in me.polygons]
+    area = {}
+    for p in me.polygons:
+        area[part[p.index]] = area.get(part[p.index], 0.0) + p.area
+    big = max(area, key=area.get)
+    on_big = sum(1 for i in hidden if part[i] == big)
+    hull_faces = 0
+    bm = bmesh.new()
+    try:
+        for v in me.vertices:
+            bm.verts.new(v.co)
+        res = bmesh.ops.convex_hull(bm, input=bm.verts[:], use_existing_faces=False)
+        bmesh.ops.delete(bm, geom=[g for g in res["geom_interior"] if isinstance(g, bmesh.types.BMVert)], context="VERTS")
+        bm.normal_update()
+        tree = BVHTree.FromBMesh(bm) if len(bm.faces) else None
+    except (RuntimeError, ValueError):
+        tree = None                                          # a flat mesh has no hull
+    finally:
+        bm.free()
+    if tree is not None:
+        cos = _coords(me)
+        lo = [min(c[k] for c in cos) for k in range(3)]
+        hi = [max(c[k] for c in cos) for k in range(3)]
+        skin = _HULL_SKIN * (Vector(hi) - Vector(lo)).length
+        for i in hidden:
+            p = me.polygons[i]
+            _co, n, _i, d = tree.find_nearest(p.center)
+            if d is not None and d <= skin and n.dot(p.normal) > 0.5:
+                hull_faces += 1
+    out = {"looseParts": len(area), "flaggedOnLargestPart": on_big, "flaggedOnHullFacingOut": hull_faces}
+    said = []
+    if len(area) > 1 and on_big * 2 > len(hidden):
+        said.append("%d of the %d flagged faces are on the largest loose part, which is usually the outer shell"
+                    % (on_big, len(hidden)))
+    if hull_faces:
+        said.append("%d flagged face(s) lie on the mesh's convex hull and face out" % hull_faces)
+    if said:
+        out["warning"] = "%s - look at them before they go (dryRun lists them), or name the shell in protect." \
+                         % "; ".join(said)
+    return out
 
 
 def op_remove_interior_faces(params):
@@ -989,6 +1075,14 @@ def op_remove_interior_faces(params):
                         corners
       dryRun (bool)     find and count only
       limit (int)       face indices listed, default 1024, 0 for all
+      protect           faces never deleted that still block rays: indices, {ranges: [[start, end]]}, {faceRanges: a
+                        join_objects reply's, part: "Cab"}, {materials: [...]}, a select_faces reply, or a list of those
+      openings          faces a ray passes through, in the same shapes: the glass of a cab, so the seats behind it are
+                        seen. They are kept.
+    A face no ray leaves is tried again with 4,096 rays, each in its own direction from its own point of the face, before
+    it is called hidden (secondLookKept counts the ones that saved): narrow gaps, and wide faces another part mostly
+    covers. outerShell warns when what is flagged looks like the outside: most of it on the largest loose part,
+    or faces lying on the convex hull and facing out.
     A face is SEEN when some ray from one of its points, on either side, leaves the mesh's bounds meeting nothing of
     it - so an open sheet's faces are all seen, and a face behind a gap no ray threads can read as hidden (more rays
     find narrow gaps). Only this object's own faces block a ray. Reply: facesTested, raysCast, interiorFaces {count,
@@ -1009,7 +1103,16 @@ def op_remove_interior_faces(params):
     me = obj.data
     if not len(me.polygons):
         raise MifOpError("'%s' has no faces. %s" % (obj.name, tail))
-    hidden, cast = _hidden_faces(me, rays, samples)
+    protect = frozenset(face_selection(params["protect"], obj, "protect")) if params.get("protect") is not None \
+        else frozenset()
+    openings = frozenset(face_selection(params["openings"], obj, "openings")) if params.get("openings") is not None \
+        else frozenset()
+    if len(openings) == len(me.polygons):
+        raise MifOpError("openings names every face of '%s', so nothing is left to hide anything. %s" % (obj.name, tail))
+    hidden, cast, saved = _hidden_faces(me, rays, samples, openings, openings)
+    kept = [i for i in hidden if i in protect]
+    hidden = [i for i in hidden if i not in protect]
+    doubts = _outer_shell_doubts(me, hidden) if hidden else None
     mw = obj.matrix_world
     area = 0.0
     for i in hidden:
@@ -1037,15 +1140,25 @@ def op_remove_interior_faces(params):
     after = mesh_counts(obj)
     shown, omitted = _capped(hidden, limit)
     out = {"object": obj.name, "dryRun": dry, "rays": rays, "samples": samples, "facesTested": before["faces"],
-           "raysCast": cast,
+           "raysCast": cast, "secondLookKept": saved,
            "interiorFaces": {"count": len(hidden), "indices": shown, "indicesOmitted": omitted,
                              "area": round(area, 9)},
            "before": before, "after": after,
            "removed": {"faces": before["faces"] - after["faces"], "edges": before["edges"] - after["edges"],
                        "vertices": before["verts"] - after["verts"]},
            "changed": before != after}
+    if protect:
+        out["protected"] = {"faces": len(protect), "hiddenButKept": len(kept)}
+    if openings:
+        out["openings"] = {"faces": len(openings)}
+    if doubts is not None:
+        warning = doubts.pop("warning", None)
+        out["outerShell"] = doubts
+        if warning:
+            out["warnings"] = [warning]
     if not hidden:
-        out["note"] = "every face is reached by a ray from outside - nothing is sealed inside"
+        out["note"] = ("every face is reached by a ray from outside - nothing is sealed inside" if not kept else
+                       "every hidden face is in protect, so nothing was removed")
     out.update(shared_data_note(obj))
     return out
 

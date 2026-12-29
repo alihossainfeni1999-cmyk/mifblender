@@ -26,6 +26,7 @@ import math
 import os
 import time
 import uuid
+from contextlib import ExitStack
 from typing import Any
 
 from mif_roblox import values as V
@@ -103,28 +104,43 @@ class _Window:
 
     def __init__(self):
         self.pid, self.hwnd, self.restored = _own_studio_pid(), None, False
+        self._handles = ExitStack()
+        self._info = {"ownStudioPid": self.pid, "restoredForCapture": False}
 
     def __enter__(self):
         if self.pid is None or os.name != "nt":
             return self
         import ctypes
-        u = ctypes.windll.user32
-        for h in _windows_of(self.pid):
-            if u.IsIconic(h):
-                u.ShowWindow(h, 4)            # SW_SHOWNOACTIVATE
-                self.hwnd, self.restored = h, True
-                time.sleep(1.0)
-                break
+        from mif_roblox import launch as L
+        try:
+            # The handle is needed again when the capture finishes and the window is minimized.
+            self._handles.enter_context(L._w32().window_desktop(L.desktop_for(self.pid)))
+            u = ctypes.windll.user32
+            for h in _windows_of(self.pid):
+                if u.IsIconic(h):
+                    u.ShowWindow(h, 4)            # SW_SHOWNOACTIVATE
+                    self.hwnd, self.restored = h, True
+                    self._info["restoredForCapture"] = True
+                    time.sleep(1.0)
+                    break
+        except OSError as exc:
+            self._info["warning"] = str(exc)
+            self._handles.close()
         return self
 
     def __exit__(self, *exc):
-        if self.restored:
-            import ctypes
-            ctypes.windll.user32.ShowWindow(self.hwnd, 7)   # SW_SHOWMINNOACTIVE
+        try:
+            if self.restored:
+                import ctypes
+                ctypes.windll.user32.ShowWindow(self.hwnd, 7)   # SW_SHOWMINNOACTIVE
+        except OSError as error:
+            self._info["warning"] = str(error)
+        finally:
+            self._handles.close()
         return False
 
     def info(self):
-        return {"ownStudioPid": self.pid, "restoredForCapture": self.restored}
+        return self._info
 
 
 def _shot(camera, max_width, name, folder):
@@ -160,9 +176,9 @@ def _box(path):
     return None, None, _no("the box of %s read as %r, %r" % (path, cf, sz))
 
 
-def _scratch():
+def _scratch(known_missing=False):
     T = _T()
-    if T.TOOLS["rbx_get_props"]("Workspace.MifScratch", ["Name"]).get("ok"):
+    if not known_missing and T.TOOLS["rbx_get_props"]("Workspace.MifScratch", ["Name"]).get("ok"):
         return None
     mk = T.TOOLS["rbx_create"]("Folder", "Workspace", name="MifScratch")
     return None if mk.get("ok") else mk

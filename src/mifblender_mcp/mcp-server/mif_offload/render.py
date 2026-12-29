@@ -372,13 +372,13 @@ class SshRunner:
         """A POSIX seat: `sh -s` reads the whole script on stdin, which ends at EOF, so no length limit applies."""
         try:
             r = subprocess.run(["ssh"] + self.opts + ["-p", str(self.seat["port"]), self.target, "sh -s"],
-                               input=_sh_body(script), capture_output=True, text=True, encoding="utf-8",
-                               errors="replace", timeout=timeout, env=ssh_env(), **_childproc.hidden({}))
+                               input=_sh_body(script).encode("utf-8"), capture_output=True,
+                               timeout=timeout, env=ssh_env(), **_childproc.hidden({}))
         except subprocess.TimeoutExpired:
             return 124, "", "ssh timed out after %ds" % timeout
         except OSError as exc:
             return 127, "", "ssh could not start: %s" % exc
-        return r.returncode, r.stdout or "", r.stderr or ""
+        return r.returncode, _sh_text(r.stdout), _sh_text(r.stderr)
 
     def _scp(self, args, timeout):
         try:
@@ -619,7 +619,13 @@ def _sh_args(argv):
 def _sh_body(script):
     # set -u: an unset name is an error, not an empty string; no set -e, because a probe that finds nothing (a grep, a
     # kill -0) is an answer here, and each step prints its own tagged line for the caller to read.
+    # SENT AS BYTES (2026-12-25): text-mode stdin on Windows writes every \n as \r\n, and a Linux seat's sh then refused
+    # its first line ("set: Illegal option -"), so no sh seat could be used from a Windows machine.
     return "set -u\numask 077\n" + script + "\nexit 0\n"
+
+
+def _sh_text(raw):
+    return (raw or b"").decode("utf-8", errors="replace").replace("\r\n", "\n")
 
 
 # The seat's free memory and its Blender jobs, in sh. Linux reads /proc (MemAvailable, each process's exe link and
@@ -706,14 +712,13 @@ class LocalPosixRunner:
 
     def run_sh(self, script, timeout):
         try:
-            r = subprocess.run([self.sh, "-s"], input=_sh_body(script), capture_output=True, text=True,
-                               encoding="utf-8", errors="replace", timeout=timeout, env=ssh_env(),
-                               **_childproc.hidden({}))
+            r = subprocess.run([self.sh, "-s"], input=_sh_body(script).encode("utf-8"), capture_output=True,
+                               timeout=timeout, env=ssh_env(), **_childproc.hidden({}))
         except subprocess.TimeoutExpired:
             return 124, "", "timed out after %ds" % timeout
         except OSError as exc:
             return 127, "", "sh could not start: %s" % exc
-        return r.returncode, r.stdout or "", r.stderr or ""
+        return r.returncode, _sh_text(r.stdout), _sh_text(r.stderr)
 
     def put(self, local, remote, timeout=900):
         shutil.copyfile(local, remote)
@@ -1026,9 +1031,12 @@ def relink_plan(rep, work):
 
 
 def _local_exe(ping):
+    """The program of the Blender that answered, or None when its pid is no process here. Read without psutil: it is not in
+    requirements.txt, so an installed package had none and every call was refused as "not a program on this machine"
+    (FOUND 2026-12-25)."""
     try:
-        import psutil
-        return psutil.Process(int(ping.get("pid"))).exe()
+        import mif_credentials                                 # noqa: PLC0415 - its reader has no dependency either
+        return mif_credentials.process_image(int(ping.get("pid")))
     except Exception:  # noqa: BLE001 - any failure is the same answer: that Blender is not a process here
         return None
 
@@ -1554,9 +1562,8 @@ def _save_job(st):
 
 def _pid_alive(pid):
     try:
-        import psutil
-        return psutil.pid_exists(int(pid))
-    except Exception:  # noqa: BLE001 - psutil missing or a bad pid: unknown, read as alive so nothing is called lost
+        return _childproc.alive(int(pid))
+    except Exception:  # noqa: BLE001 - a bad pid: unknown, read as alive so nothing is called lost
         return True
 
 

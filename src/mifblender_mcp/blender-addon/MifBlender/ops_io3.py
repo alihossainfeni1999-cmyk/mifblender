@@ -355,7 +355,8 @@ def _dump_file(path, timeout, tail):
     with open(script, "w", encoding="utf-8") as fh:
         fh.write("import bpy, json\n\n" + inspect.getsource(mif_dump) + "\n\nwith open(%r, 'w', encoding='utf-8') as fh:\n"
                  "    json.dump(mif_dump(bpy), fh)\n" % out)
-    args = [bpy.app.binary_path, "-b", "--factory-startup", "--disable-autoexec", path, "--python", script]
+    args = [bpy.app.binary_path, *childproc.thread_args(), "-b", "--factory-startup", "--disable-autoexec", path,
+            "--python", script]
     try:
         # A FREE SLOT IS WAITED FOR, up to a minute (a design choice): the read is short, and a refusal because another
         # Blender's job held the machine's one slot for a few seconds sent the caller round again for nothing.

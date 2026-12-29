@@ -100,7 +100,10 @@ def key_file(name):
 
 def read_key(name, lines=1):
     """(values or None, why). values is a list of `lines` non-empty stripped lines. The values are never returned to a
-    caller of a tool: only adapters see them, and they are remembered for redact()."""
+    caller of a tool: only adapters see them, and they are remembered for redact(). lines 0: a server of the person's own
+    that takes no key, so no file is read."""
+    if lines == 0:
+        return [], None
     path = key_file(name)
     try:
         with open(path, "r", encoding="utf-8-sig") as fh:

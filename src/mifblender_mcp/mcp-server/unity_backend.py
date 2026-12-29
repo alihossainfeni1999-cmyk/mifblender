@@ -34,7 +34,9 @@ try:
     import mif_credentials as _CRED
 except ImportError:                 # pragma: no cover - only a stripped copy of this file
     _CRED = None
-TOKEN = os.environ.get("MIF_BRIDGE_TOKEN")     # None when unset; a set value, even "", is sent as it is
+# MIF_UNITY_TOKEN first (FOUND 2026-12-03): one server reaches an Unreal and a Unity that hold different tokens, and both read MIF_BRIDGE_TOKEN.
+TOKEN_ENV = "MIF_UNITY_TOKEN" if "MIF_UNITY_TOKEN" in os.environ else "MIF_BRIDGE_TOKEN"
+TOKEN = os.environ.get(TOKEN_ENV)     # None when unset; a set value, even "", is sent as it is
 RELOAD_WAIT = float(os.environ.get("MIF_UNITY_RELOAD_WAIT", "60"))
 CALL_TIMEOUT = float(os.environ.get("MIF_UNITY_TIMEOUT", "120"))
 CONNECT_TIMEOUT = 5.0       # a closed port takes about 2.05 s to refuse on Windows; under 2 s a dead port reads as a timeout
@@ -99,13 +101,8 @@ def pid_alive(pid):
         k.CloseHandle.argtypes = [ctypes.c_void_p]
         k.CloseHandle(h)
         return bool(ok) and code.value == 259     # STILL_ACTIVE
-    if not _pid_int(pid):
-        return False
-    try:
-        os.kill(_pid_int(pid), 0)
-        return True
-    except (OSError, TypeError, ValueError):
-        return False
+    import mif_childproc
+    return mif_childproc.alive(_pid_int(pid))
 
 
 def pid_image(pid):
@@ -305,7 +302,7 @@ _TOKEN_OK = {}      # port -> the token that bridge took last
 def _token_source():
     """Where this client's token came from, in words, never the token: what a refusal names so a person can see which side to change."""
     if TOKEN is not None:
-        return "MIF_BRIDGE_TOKEN in this client's environment"
+        return "%s in this client's environment" % TOKEN_ENV
     if _CRED is None:
         return "the old default 'dev'"
     _toks, source = _CRED.bridge_tokens()
@@ -315,7 +312,7 @@ def _token_source():
 
 
 def current_token(port=None):
-    """The token a call to `port` sends first: the one that bridge took last, else MIF_BRIDGE_TOKEN, else the token file's, else "dev"."""
+    """The token a call to `port` sends first: the one that bridge took last, else MIF_UNITY_TOKEN or MIF_BRIDGE_TOKEN, else the token file's, else "dev"."""
     if port in _TOKEN_OK:
         return _TOKEN_OK[port]
     if TOKEN is not None:
@@ -578,7 +575,7 @@ def state_of(project, log_file=None):
         if kind == "reply" and isinstance(data, dict) and "X-Mif-Token" in str(data.get("error")) and (_h or {}).get("X-Mif-Backend") == "unity" and str((_h or {}).get("X-Mif-Instance")) == str(file_pid):
             out.update(editorState="wrongInstance", refusedRule="token", retryable=False,
                        tokenFrom=_token_source(),
-                       error="the bridge on port %s refused this client's token, which came from %s. Set MIF_BRIDGE_TOKEN to the one saved in this project's panel, or clear it there; an editor "
+                       error="the bridge on port %s refused this client's token, which came from %s. Set MIF_UNITY_TOKEN (Unity alone; MIF_BRIDGE_TOKEN is Unreal's too) to the one saved in this project's panel, or clear it there; an editor "
                              "started with MIF_BRIDGE_TOKEN_FILE needs the client to name the same file (Set up writes it into the entry)." % (port, _token_source()))
             return out
         if kind == "reply" and isinstance(data, dict) and data.get("backend") == "unity":
@@ -3810,6 +3807,20 @@ def mif_send_to_unity(objects: list, name: str = None, textures: bool = True) ->
     return out
 
 
+def mif_send_unity_to_blender(source: str, project: str = None, objects: list[str] = None, collection: str = None,
+                              cameras_and_lights: bool = None, inactive: bool = None, preview: bool = None) -> dict:
+    "Unity to Blender in one call, from the project's saved files, no Unity running: a scene, prefab or model comes in with its meshes as linked copies, materials with textures, cameras and lights where Unity has them. Names what did not carry. See mif_help."
+    from mif_unity_to_blender import send
+    if project is None and isinstance(source, str) and not os.path.isabs(source):
+        where = _resolve()
+        if where.get("ok") is False:
+            return {"ok": False, "error": "source %r is a path inside a project, and which project is not known: give project (its folder) "
+                                          "or a full path. NOTHING was placed." % source}
+        project = where["project"]
+    return send(BLENDER, source, project=project, objects=objects, collection=collection,
+                cameras_and_lights=cameras_and_lights is not False, inactive=bool(inactive), preview=bool(preview))
+
+
 # ------------------------------------------------------------------ 1.5 growth, batch B: pixels, fonts, asset scans, .unitypackage export, lines, trails, particle play state
 
 
@@ -4436,6 +4447,7 @@ def uy_netcode_session_control(action: str, manager: dict = None) -> dict:
 
 TOOLS = {name: fn for name, fn in sorted(globals().items()) if name.startswith("uy_") and callable(fn)}
 TOOLS["mif_send_to_unity"] = mif_send_to_unity
+TOOLS["mif_send_unity_to_blender"] = mif_send_unity_to_blender
 
 # What the MCP server's own pack machinery reads. Not in packs.json: that file is generated from server.py and stays Unreal and Blender. Not in the default list.
 PACK = {

@@ -7,14 +7,18 @@ that could not be checked says so. The token is never printed.
 import argparse
 import glob
 import hashlib
+import importlib.util
 import json
 import os
+import queue
 import re
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 
 from mifblender_mcp import __version__
 
@@ -178,6 +182,31 @@ def toml_block(command, args, token):
 # the token it gives the add-on in this file too, so a client that is handed no token - Claude Code, whose `claude mcp
 # add` takes an environment value only on its command line, where every process listing shows it (FOUND 2026-11-22) -
 # reaches Blender through the file, which the MCP server reads by itself.
+def _write_roots():
+    """The add-on's own write-root rule (its write_roots.py, standard library only), loaded by path."""
+    path = os.path.join(ADDON_DIR, "write_roots.py")
+    if not os.path.isfile(path):                     # run from the source tree, where the add-on is beside this folder
+        path = os.path.join(os.path.dirname(os.path.dirname(HERE)), "blender-addon", ADDON_MODULE, "write_roots.py")
+    spec = importlib.util.spec_from_file_location("mifblender_write_roots", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def add_work_folders(folders):
+    """List each folder as one MifBlender's tools may save files in. Prints a line for each; 0 when all are listed."""
+    rc, wr = 0, _write_roots()
+    for f in folders:
+        try:
+            added, _now = wr.add_folder(f)
+            print("Work folder %s: %s" % (os.path.abspath(os.path.expanduser(f)),
+                                          "added to %s" % wr.roots_file() if added else "already listed"))
+        except (OSError, ValueError) as exc:
+            print("Work folder: FAILED %s" % exc)
+            rc = 1
+    return rc
+
+
 def token_file_path():
     raw = (os.environ.get("MIF_BLENDER_TOKEN_FILE") or "").strip()
     if raw:
@@ -687,6 +716,29 @@ def parse_headless_args(argv):
     return ap.parse_args(argv)
 
 
+class _Stopped(Exception):
+    """A signal that asks this process to end; args[0] is its number."""
+
+
+def _stop_signals():
+    """Turn SIGTERM and SIGHUP into _Stopped and return what puts them back. FOUND 2026-12-25: only Ctrl-C ended the
+    Blender, so `kill`, `docker stop` and a closed SSH session left it running and holding the port."""
+    def stop(num, _frame):
+        raise _Stopped(num)
+    old = {}
+    for name in ("SIGTERM", "SIGHUP"):
+        num = getattr(signal, name, None)
+        # one the caller had us ignore (nohup) stays ignored; only the main thread may set a handler
+        if num is None or threading.current_thread() is not threading.main_thread() or signal.getsignal(num) == signal.SIG_IGN:
+            continue
+        old[num] = signal.signal(num, stop)
+
+    def restore():
+        for num, handler in old.items():
+            signal.signal(num, handler if handler is not None else signal.SIG_DFL)
+    return restore
+
+
 def serve_headless(argv=None):
     a = parse_headless_args(argv or [])
     if not 1024 <= a.port <= 65535:
@@ -715,6 +767,63 @@ def serve_headless(argv=None):
         env["BLENDER_USER_SCRIPTS"] = scripts
     cmd = blender_command(exe, scripts, token_path)
     cmd += ["--background", "--python-exit-code", "1", "--python-expr", HEADLESS_EXPR]
+    restore = _stop_signals()
+    try:
+        return _serve_blender(cmd, env, a.port)
+    except _Stopped as e:
+        return 128 + e.args[0]
+    finally:
+        restore()
+
+
+def _end_with_this_process(proc):
+    """Windows: put proc in a job that ends with this process, and return the job's handle to keep (None elsewhere, or when
+    Windows refuses). FOUND 2026-12-26: Windows ends a process without telling it, so a stopped serve-headless left its
+    Blender running and holding the port; SIGTERM does not exist there to catch."""
+    if os.name != "nt":
+        return None
+    import ctypes
+    from ctypes import wintypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateJobObjectW.restype = wintypes.HANDLE
+    k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+    k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    job = k32.CreateJobObjectW(None, None)
+    # JOBOBJECT_EXTENDED_LIMIT_INFORMATION, whose LimitFlags follow two 8-byte times: KILL_ON_JOB_CLOSE is 0x2000
+    limits = (ctypes.c_uint32 * ((144 if ctypes.sizeof(ctypes.c_void_p) == 8 else 112) // 4))()
+    limits[4] = 0x2000
+    if job and k32.SetInformationJobObject(job, 9, limits, ctypes.sizeof(limits)) \
+            and k32.AssignProcessToJobObject(job, int(proc._handle)):
+        return job
+    if job:
+        k32.CloseHandle(job)
+    return None
+
+
+def _output_lines(proc):
+    """proc's output, line by line, read on a thread. FOUND 2026-12-26 on Windows: a main thread blocked reading a silent
+    Blender's pipe never sees Ctrl-C, so the command hung until Blender printed again. Waiting in short steps does."""
+    lines = queue.Queue()
+
+    def pump():
+        for line in proc.stdout:
+            lines.put(line)
+        lines.put(None)
+    threading.Thread(target=pump, daemon=True).start()
+    while True:
+        try:
+            line = lines.get(timeout=0.5)
+        except queue.Empty:
+            continue
+        if line is None:
+            return
+        yield line
+
+
+def _serve_blender(cmd, env, port):
+    """Run that Blender in the foreground until it ends or this process is told to stop; its exit code."""
     try:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
                                 errors="replace", env=env, **HIDE)
@@ -722,8 +831,9 @@ def serve_headless(argv=None):
         print("mifblender serve-headless: could not start %s: %s" % (" ".join(cmd[:3]), e), file=sys.stderr)
         return 1
     token_file, ready = None, False
+    job = _end_with_this_process(proc)          # held to the end: Windows closes it with this process, however that ends
     try:
-        for line in proc.stdout:
+        for line in _output_lines(proc):
             # Blender's own output goes to stderr; stdout carries the one ready line, so a script can read it
             sys.stderr.write(line)
             if line.startswith("MIFBLENDER_HEADLESS_TOKENFILE "):
@@ -736,7 +846,7 @@ def serve_headless(argv=None):
                 print("MifBlender serving on %s (Blender pid %d); token file %s. Ctrl-C stops it." % (
                     where, proc.pid, token_file or "(not reported)"), flush=True)
             elif line.startswith(HEADLESS_BIND_FAIL):
-                print("mifblender serve-headless: port %d is taken - pass another --port" % a.port, file=sys.stderr)
+                print("mifblender serve-headless: port %d is taken - pass another --port" % port, file=sys.stderr)
         return proc.wait()
     except KeyboardInterrupt:
         return 130
@@ -749,6 +859,9 @@ def serve_headless(argv=None):
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait(timeout=15)
+        if job:
+            import ctypes
+            ctypes.WinDLL("kernel32").CloseHandle(ctypes.c_void_p(job))
 
 
 # ---------------------------------------------------------------------------------------------------- the command
@@ -841,6 +954,9 @@ def parse_args(argv):
     ap.add_argument("--check", action="store_true", help="report what is set up, and change nothing")
     ap.add_argument("--upgrade", action="store_true", help="bring the add-on and every client entry to this version")
     ap.add_argument("--uninstall", action="store_true", help="remove the client entries and the add-on")
+    ap.add_argument("--work-folder", action="append", metavar="FOLDER",
+                    help="a folder the assistant may save files in, besides the open .blend's folder and the temp folder; "
+                         "repeat for several")
     ap.add_argument("--json", action="store_true", help="print the plan and any questions as JSON, and change nothing")
     return ap.parse_args(argv)
 
@@ -866,6 +982,7 @@ def main(argv=None):
     if a.json or a.dry_run:
         plan = {"version": __version__, "clients": clients, "blenders": blenders, "runningBlenders": pids,
                 "uninstall": a.uninstall, "questions": questions, "changed": False,
+                "workFolders": a.work_folder or [], "writeFolders": _write_roots().describe(scratch=[tempfile.gettempdir()]),
                 "clientConfigs": {c: ("claude mcp add (Claude Code's own command)" if c == "claude-code"
                                       else client_config_path(c)) for c in clients}}
         if a.dry_run:
@@ -896,10 +1013,14 @@ def main(argv=None):
             print("  %-15s %s" % (c, where))
         if not clients:
             print("  AI apps: none")
+        for f in a.work_folder or []:
+            print("  Work folder: %s" % f)
         return 0
 
     if a.check:
         rc = 0
+        print("Files may be saved in: the open .blend's folder, %s (add one with --work-folder)" % ", ".join(
+            f["path"] for f in _write_roots().describe(scratch=[tempfile.gettempdir()])["folders"]))
         for c in clients:
             present = c != "claude-code" and os.path.exists(client_config_path(c)) and SERVER_NAME in open(
                 client_config_path(c), encoding="utf-8-sig").read()
@@ -934,6 +1055,15 @@ def main(argv=None):
         return 1
 
     rc = 0
+    work = list(a.work_folder or [])
+    if not a.uninstall and not work and not a.yes and sys.stdin.isatty():
+        try:
+            work = [f for f in [input("A folder your AI may save files in, besides each .blend's own (Enter for none): ")
+                                .strip().strip('"')] if f]
+        except EOFError:
+            work = []
+    if work and not a.uninstall:
+        rc = add_work_folders(work)
     if a.uninstall:
         for c in clients:
             ok, msg = disconnect_client(c)

@@ -38,7 +38,7 @@ _FRAME_KEYS = {"object", "name", "camera", "fit", "allViews"}
 # correctly called unreachable - and a second name for the same thing is not worth a
 # baseline entry. One name, one meaning.
 _VIEW_KEYS = {"focus", "distance", "azimuth", "elevation", "lookFrom",
-              "perspective", "lens"}
+              "perspective", "lens", "clipStart", "clipEnd"}
 
 
 def _view3d_spaces():
@@ -54,6 +54,62 @@ def _view3d_spaces():
             if sp.type == "VIEW_3D":
                 out.append((area, sp))
     return out
+
+
+def file_views():
+    """[(screen name, space)] of every 3D view the FILE holds - each workspace's, and one behind another editor's tab -
+    with a window or without. The clip range is a view's own setting, so opening the file elsewhere shows each one's."""
+    out = []
+    for screen in getattr(bpy.data, "screens", ()):
+        for area in screen.areas:
+            out += [(screen.name, sp) for sp in area.spaces if sp.type == "VIEW_3D"]
+    return out
+
+
+def clip_warning(scene=None):
+    """One line when the scene is larger than some 3D view of the file draws, else None. FOUND 2026-12-07: a file in
+    centimetres held a model 7,923 units long and every view clipped at 1,000, so it opened showing a part of it, and
+    nothing said so. Compared: the scene's longest side against each view's clip_end."""
+    scene = scene or bpy.context.scene
+    views = file_views()
+    if scene is None or not views:
+        return None
+    lo, hi = [float("inf")] * 3, [float("-inf")] * 3
+    for ob in scene.objects:
+        if ob.type in ("CAMERA", "LIGHT", "EMPTY", "SPEAKER", "LIGHT_PROBE"):
+            continue
+        m = ob.matrix_world
+        for corner in ob.bound_box:
+            p = m @ Vector(corner)
+            for i in range(3):
+                lo[i], hi[i] = min(lo[i], p[i]), max(hi[i], p[i])
+    size = max((b - a for a, b in zip(lo, hi)), default=0.0)
+    short = [sp.clip_end for _s, sp in views if sp.clip_end < size]
+    if not short or size == float("inf"):
+        return None
+    return ("the scene is %g units across its longest side and %d of the file's %d 3D view(s) clip at clip_end %g, so they "
+            "draw only a part of it. set_viewport_view {clipStart, clipEnd} sets every view, e.g. clipEnd %g."
+            % (round(size, 3), len(short), len(views), round(min(short), 4), float("%.1g" % (size * 5))))
+
+
+def _set_clip(start, end):
+    """Set and read back the clip range of every 3D view in the file."""
+    rows, wrong = {}, 0
+    views = file_views()
+    for screen, sp in views:
+        if start is not None and end is not None and start >= sp.clip_end:
+            sp.clip_end = end                       # the wider end first: Blender keeps start below end
+        if start is not None:
+            sp.clip_start = start
+        if end is not None:
+            sp.clip_end = end
+        got = (round(float(sp.clip_start), 6), round(float(sp.clip_end), 6))
+        rows[got] = rows.get(got, 0) + 1
+        wrong += any(w is not None and abs(g - w) > 1e-4 * max(1.0, abs(w)) for w, g in ((start, got[0]), (end, got[1])))
+    if wrong:
+        raise MifOpError("%d of %d view(s) read back another clip range than asked: %s." % (
+            wrong, len(views), "; ".join("%g to %g" % k for k in rows)))
+    return {"views": len(views), "ranges": [{"clipStart": k[0], "clipEnd": k[1], "views": n} for k, n in rows.items()]}
 
 
 def op_set_viewport_shading(params):
@@ -440,6 +496,9 @@ def op_set_viewport_view(params):
       perspective              PERSP | ORTHO | CAMERA
       lens (float)             the view's focal length in mm, within the 3D view's own range (1 to 250); outside it
                                is refused rather than clamped
+      clipStart, clipEnd (float)   the near and far clip distance, in scene units, of EVERY 3D view in the file, each
+                               workspace's - not only the open one, and without a window too. clip in the reply reads
+                               them back; scene_info and save_file warn when a view clips before the scene's size
     """
     import math
     import mathutils
@@ -453,6 +512,24 @@ def op_set_viewport_view(params):
         if not prop.hard_min <= lens <= prop.hard_max:
             raise MifOpError("lens must be %g to %g mm for a 3D view, got %g. NOTHING was changed."
                              % (prop.hard_min, prop.hard_max, lens))
+    clip = [take_float(params, k, default=None) for k in ("clipStart", "clipEnd")]
+    clipped = any(v is not None for v in clip)
+    if clipped:
+        for key, attr, v in zip(("clipStart", "clipEnd"), ("clip_start", "clip_end"), clip):
+            prop = bpy.types.SpaceView3D.bl_rna.properties[attr]
+            if v is not None and not prop.hard_min <= v <= prop.hard_max:
+                raise MifOpError("%s must be %g to %g for a 3D view, got %g. NOTHING was changed."
+                                 % (key, prop.hard_min, prop.hard_max, v))
+        if not file_views():
+            raise MifOpError("this file holds no 3D view to clip. NOTHING was changed.")
+        for _screen, view in file_views():
+            low = clip[0] if clip[0] is not None else view.clip_start
+            high = clip[1] if clip[1] is not None else view.clip_end
+            if low >= high:
+                raise MifOpError("clipStart %g is not below clipEnd %g%s. NOTHING was changed." % (
+                    low, high, "" if None not in clip else " (a view of this file holds the other one)"))
+        if not any(params.get(k) is not None for k in _VIEW_KEYS - {"clipStart", "clipEnd"}):
+            return {"clip": _set_clip(*clip), "clipWarning": clip_warning()}
     spaces = _view3d_spaces()
     if not spaces:
         raise MifOpError("there is no 3D viewport in this Blender. NOTHING was changed.")
@@ -527,7 +604,10 @@ def op_set_viewport_view(params):
     if lens is not None:
         sp.lens = lens
 
-    return _view_readback(r3d, sp)
+    out = _view_readback(r3d, sp)
+    if clipped:
+        out.update(clip=_set_clip(*clip), clipWarning=clip_warning())
+    return out
 
 
 def _vec3_of(v, key):

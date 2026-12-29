@@ -1,5 +1,6 @@
 # Copyright 2026 Mifsopo. All Rights Reserved.
-"""One picture fitted for a client's MCP image block: a long edge and a byte limit, standard library only (gif.py's reader).
+"""One picture fitted for a client's MCP image block: a long edge and a byte limit. Standard library (gif.py's reader),
+with Pillow used for the same work when it is installed.
 
 WHY: a model sees a picture only through an image content block. Base64 inside a text block is read as text, and a client
 caps text, so a render's preview either cost tens of thousands of tokens or was withheld. The limits, and why:
@@ -93,6 +94,38 @@ def _shrunk(w, h, longest):
     return max(1, round(w * k)), max(1, round(h * k))
 
 
+def _pillow_rgb(data):
+    """The PNG as a Pillow RGB image, or None when Pillow is not installed or the file is one the plain reader must judge.
+
+    WHY (2026-12-22): a 1280x720 PNG over the byte limit took 1.7 s here in plain Python, holding the server's thread, so
+    pictures asked for together queued behind each other; Pillow does the same in about 0.2 s. Only what read_png_bytes takes
+    at 8 bits goes this way, alpha laid on black as it lays it, and a file Pillow cannot read whole goes to that reader, so
+    every refusal stays its own."""
+    if len(data) < 29 or data[24] != 8 or data[25] not in (0, 2, 3, 4, 6) or data[28] != 0:
+        return None
+    try:
+        import io
+        from PIL import Image, ImageChops                                  # noqa: PLC0415 - optional
+        with Image.open(io.BytesIO(data)) as im:
+            im.load()
+            if im.mode in ("RGBA", "LA", "PA") or (im.mode == "P" and "transparency" in im.info):
+                *rgb, alpha = im.convert("RGBA").split()
+                return Image.merge("RGB", [ImageChops.multiply(c, alpha) for c in rgb])
+            return im.convert("RGB")
+    except Exception:                                                      # noqa: BLE001 - not installed, or not readable by it
+        return None
+
+
+def _pillow_png(im, out_w, out_h):
+    import io
+    from PIL import Image                                                  # noqa: PLC0415 - _pillow_rgb already imported it
+    if (out_w, out_h) != im.size:
+        im = im.resize((out_w, out_h), Image.Resampling.BOX)
+    buf = io.BytesIO()
+    im.save(buf, "PNG", compress_level=6)
+    return buf.getvalue()
+
+
 def fit(data, name="the picture", max_px=None, max_bytes=None):
     """{data, mime, width, height, sourceWidth, sourceHeight, scaled} - bytes a client can show, within both limits.
 
@@ -126,7 +159,10 @@ def fit(data, name="the picture", max_px=None, max_bytes=None):
     if size and size[0] * size[1] > MAX_SOURCE_PIXELS:
         raise Refusal("%s is %dx%d, over the %d megapixels this server decodes." % (name, size[0], size[1],
                                                                                     MAX_SOURCE_PIXELS // 1000000))
-    if mime is None:
+    fast = _pillow_rgb(data) if mime == "image/png" else None
+    if fast is not None:
+        (w, h), rows = fast.size, None
+    elif mime is None:
         w, h, rows = read_bmp(name) if isinstance(name, str) and os.path.isfile(name) else (0, 0, [])
         if not rows:
             raise Refusal("%s is a BMP that is not a file on disk." % name)
@@ -134,8 +170,10 @@ def fit(data, name="the picture", max_px=None, max_bytes=None):
         w, h, rows = read_png_bytes(data, name)
     out_w, out_h = _shrunk(w, h, min(limit_px, max(w, h)))
     while True:
-        scaled = rows if (out_w, out_h) == (w, h) else scale(w, h, rows, out_w, out_h)
-        png = encode_png(out_w, out_h, scaled)
+        if fast is not None:
+            png = _pillow_png(fast, out_w, out_h)
+        else:
+            png = encode_png(out_w, out_h, rows if (out_w, out_h) == (w, h) else scale(w, h, rows, out_w, out_h))
         if len(png) <= limit_bytes:
             return {"data": png, "mime": "image/png", "width": out_w, "height": out_h, "sourceWidth": w, "sourceHeight": h,
                     "scaled": (out_w, out_h) != (w, h)}

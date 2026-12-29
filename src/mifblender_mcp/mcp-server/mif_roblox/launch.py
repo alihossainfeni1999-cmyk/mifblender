@@ -13,6 +13,7 @@ the first live rbx_launch, not assumed. The hooks below (PROCESSES, SPAWN, TERMI
 IS_ALIVE, PARENTS) are what
 a suite replaces.
 """
+import functools
 import json
 import os
 import re
@@ -36,11 +37,76 @@ def _w32():
     return W
 
 
+# Only launches confirmed by this process. An unreadable record must not disable unrelated Studios.
+_LOCAL_HIDDEN = {}
+
+
+def _remember_launch(row):
+    pid = row["pid"]
+    if row.get("hidden"):
+        _LOCAL_HIDDEN[pid] = {"pid": pid, "start": row.get("start"), "hidden": True,
+                              "desktop": row.get("desktop")}
+    else:
+        _LOCAL_HIDDEN.pop(pid, None)
+
+
+def desktop_for(pid):
+    """The recorded desktop of an edit Studio or its play test. An old hidden record without a name is unsafe."""
+    if not pid:
+        return None
+    failure = None
+    for attempt in range(2):
+        try:
+            rows = [r for r in _read_records(strict=True) if r.get("pid")]
+            break
+        except OSError as exc:
+            if not attempt:
+                # Another process may be replacing the launch file.
+                time.sleep(0.05)
+                continue
+            failure = exc
+            rows = list(_LOCAL_HIDDEN.copy().values())
+    row = next((r for r in rows if r["pid"] == pid), None)
+    if row is None:
+        hidden = [r for r in rows if r.get("hidden") or r.get("desktop")]
+        if not hidden:
+            return None
+        edit = EDIT_PID(pid)
+        row = next((r for r in hidden if r["pid"] == edit), None)
+        if edit is None:
+            row = next((r for r in hidden if descends_from(pid, r["pid"])), None)
+    if row is None or not (row.get("hidden") or row.get("desktop")):
+        return None
+    if failure is not None:
+        # A pid can have been reused since our launch. Never refuse an unrelated process on that evidence.
+        live = dict(running())
+        start = live.get(row["pid"])
+        if row["pid"] not in live or (start is not None and row.get("start") is not None
+                                      and abs(start - row["start"]) > START_SLACK):
+            _LOCAL_HIDDEN.pop(row["pid"], None)
+            return None
+        raise failure
+    name = row.get("desktop")
+    if not isinstance(name, str) or not name:
+        raise OSError("The hidden launch record for pid %s has no desktop name. Close it by pid and relaunch"
+                      % row["pid"])
+    return name
+
+
+def _on_desktop(fn):
+    """Keep the desktop handle live until the last window read or post, including nested recovery checks."""
+    @functools.wraps(fn)
+    def wrapper(pid, *args, **kwargs):
+        W = _w32()
+        if W.selected_desktop() is not None:
+            return fn(pid, *args, **kwargs)
+        with W.window_desktop(desktop_for(pid)):
+            return fn(pid, *args, **kwargs)
+    return wrapper
+
+
 def _each_top(cb):
-    """cb(hwnd, desk) for every top-level window of the caller's desktop (desk 0) and then of every other desktop of the
-    window station (desk 1, 2, ...; MifBridge's hidden desktop, a dev tool's, is one of them, and a machine
-    can hold several): a Studio started hidden, and the play-test windows it opens, live there, and EnumWindows alone
-    never sees them. z-order is only comparable within one desk."""
+    """Walk the selected desktop, or all desktops for an ordinary window. Z-order is local to a desktop."""
     from ctypes import wintypes
     for hwnd, desk in _w32().top_windows():
         cb(wintypes.HWND(hwnd), desk)
@@ -64,19 +130,18 @@ def _terminate(pid):
         k.CloseHandle(ctypes.c_void_p(h))
 
 
-_HIDDEN_KEEP = []                   # hidden launches of this process: each holds its desktop handle open
-
-
-def _spawn_hidden(args):
-    """Start args on MifBridge's hidden desktop, so Studio
-    and every window it opens - its play-test servers and clients start on their parent's desktop - never reach the
-    person's screen. The process is an ordinary child, stopped by its pid like any other."""
+def _hidden_desktop():
     tools = os.path.dirname(os.path.dirname(HERE))
     if tools not in sys.path:
         sys.path.insert(0, tools)
     import hidden_desktop
-    proc = hidden_desktop.start_hidden(args)
-    _HIDDEN_KEEP.append(proc)
+    return hidden_desktop
+
+
+def _spawn_hidden(args, port):
+    """Reuse the lane's desktop. Other processes can keep handles to it long after Studio exits."""
+    proc = _hidden_desktop().start_hidden(args, desktop="Studio_%d" % port)
+    proc.close()
     return proc
 
 
@@ -84,11 +149,12 @@ PROCESSES = _processes
 SPAWN = subprocess.Popen
 SPAWN_HIDDEN = _spawn_hidden
 TERMINATE = _terminate
-CLOSE_WINDOWS = lambda pid: _w32().close_windows(pid)  # noqa: E731 - a hook a suite replaces
-MINIMIZE_WINDOWS = lambda pid: _w32().minimize_windows(pid)  # noqa: E731
+CLOSE_WINDOWS = _on_desktop(lambda pid: _w32().close_windows(pid))
+MINIMIZE_WINDOWS = _on_desktop(lambda pid: _w32().minimize_windows(pid))
 IS_ALIVE = lambda pid: _w32().is_alive(pid)  # noqa: E731
 
 
+@_on_desktop
 def _lower_windows(pid):
     """Put every visible top-level window of pid at the bottom of the z-order without activating it (SetWindowPos
     HWND_BOTTOM, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE), restoring a minimized one without activation first
@@ -134,6 +200,7 @@ def _user32():
     return u
 
 
+@_on_desktop
 def _window_state(pid):
     """What pid's visible top-level windows are doing right now: {"windows": how many, "iconic": any minimized,
     "foreground": one of them is the foreground window}. Reads only (IsWindowVisible, IsIconic, GetForegroundWindow)."""
@@ -151,12 +218,14 @@ def _window_state(pid):
         return True
     _each_top(cb)
     return {"windows": len(hits), "iconic": any(bool(user32.IsIconic(h)) for h in hits),
-            "foreground": bool(fg) and any(h == fg for h in hits)}
+            "foreground": bool(fg) and any(h.value == fg for h in hits),
+            "desktop": _w32().selected_desktop()}
 
 
 WINDOW_STATE = _window_state
 
 
+@_on_desktop
 def _capture_window(pid):
     """The pixels of pid's largest visible top-level window, as (width, height, RGBA bytes), read with PrintWindow
     (PW_RENDERFULLCONTENT) into a 32-bit DIB: the window draws itself into our bitmap, so it need not be on top and
@@ -181,7 +250,7 @@ def _capture_window(pid):
     _area, hwnd, w, h = max(wins, key=lambda x: x[0])
     if w <= 0 or h <= 0:
         return None
-    return _print_hwnd(hwnd, w, h)
+    return _print_hwnd(hwnd.value, w, h)
 
 
 def _print_hwnd(hwnd, w, h, printer=None):
@@ -216,7 +285,8 @@ def _print_hwnd(hwnd, w, h, printer=None):
     bmp = gdi32.CreateDIBSection(mem, ctypes.byref(bih), 0, ctypes.byref(bits), None, 0)
     old = gdi32.SelectObject(mem, bmp)
     try:
-        (printer or user32.PrintWindow)(wintypes.HWND(hwnd), mem, 2)          # PW_RENDERFULLCONTENT
+        if not bits or not (printer or user32.PrintWindow)(wintypes.HWND(hwnd), mem, 2):
+            return None
         raw = ctypes.string_at(bits, w * h * 4)
     finally:
         gdi32.SelectObject(mem, old)
@@ -232,6 +302,7 @@ def _print_hwnd(hwnd, w, h, printer=None):
 CAPTURE_WINDOW = _capture_window
 
 
+@_on_desktop
 def _capture_window_checked(pid):
     """CAPTURE_WINDOW with the proof of whose window it was (found 2026-11-26: with about 12 Studios open, a play
     probe's capture came back as another Studio's window, judged only as a picture). The window is chosen as
@@ -280,10 +351,11 @@ def _capture_window_checked(pid):
     def printer(hw, mem, flags):
         printed["ok"] = bool(user32.PrintWindow(hw, mem, flags))
         return printed["ok"]
-    image = _print_hwnd(hwnd, w, h, printer=printer)
+    image = _print_hwnd(hwnd.value, w, h, printer=printer)
     after = owner_of(hwnd)
-    return {"image": image if printed["ok"] else None, "hwnd": int(hwnd), "ownerBefore": before, "ownerAfter": after,
-            "printed": printed["ok"], "rect": list(rc), "coveredBy": covered[:8]}
+    return {"image": image if printed["ok"] else None, "hwnd": hwnd.value, "ownerBefore": before, "ownerAfter": after,
+            "printed": printed["ok"], "rect": list(rc), "coveredBy": covered[:8],
+            "desktop": _w32().selected_desktop()}
 
 
 CAPTURE_WINDOW_CHECKED = _capture_window_checked
@@ -318,6 +390,7 @@ def test_identity(pid):
 TEST_IDENTITY = test_identity
 
 
+@_on_desktop
 def _child_rects(pid):
     """Every visible child window of pid's largest visible top-level window (the one CAPTURE_WINDOW reads), as
     {"x", "y", "w", "h", "class"} relative to that window's top-left corner, so a box found here is a box of the capture.
@@ -325,7 +398,7 @@ def _child_rects(pid):
     import ctypes
     from ctypes import wintypes
     user32 = _user32()
-    proto = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    proto = _w32().WNDENUMPROC
     tops = []
 
     def cb(hwnd, _lp):
@@ -733,12 +806,17 @@ def is_scratch_place(path):
         and os.path.basename(os.path.dirname(os.path.abspath(path))).lower() != "copies"
 
 
-def _read_records():
+def _read_records(strict=False):
     try:
         with open(record_path(), encoding="utf-8") as fh:
             rows = json.load(fh)
-        return rows if isinstance(rows, list) else []
-    except (OSError, ValueError):
+        if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
+            raise ValueError("expected a list of launch records")
+        return rows
+    except (OSError, ValueError) as exc:
+        if strict:
+            raise OSError("Cannot read %s to select the desktop. Check the launch records and retry: %s"
+                          % (record_path(), exc)) from exc
         return []
 
 
@@ -828,19 +906,23 @@ def launch(exe, place, settle=8.0, port=None, hidden=False, copy_source=None):
     token = "%d-%d" % (os.getpid(), int(t0 * 1000))
     with _RecordLock():
         _write_records(_read_records() + [{"pending": token, "t0": t0, "port": port, "place": place,
-                                           "lanePid": os.getpid(), "at": time.strftime("%Y-%m-%dT%H:%M:%S")}])
+                                           "hidden": bool(hidden), "lanePid": os.getpid(),
+                                           "at": time.strftime("%Y-%m-%dT%H:%M:%S")}])
     args = [exe, "-task", "EditFile", "-localPlaceFile", place]
     try:
         if hidden:
-            proc = SPAWN_HIDDEN(args)
+            proc = SPAWN_HIDDEN(args, port)
         else:
             # window: Roblox Studio is a GUI application the person asked to have launched; its window is the point.
             proc = SPAWN(args, creationflags=getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
                          close_fds=True)
-    except OSError:
+    except (OSError, ImportError, AttributeError) as exc:
         with _RecordLock():
             _write_records([r for r in _read_records() if r.get("pending") != token])
-        raise
+        if isinstance(exc, OSError):
+            raise
+        raise OSError("Cannot start Studio. Check the Windows launcher installation: %s" % exc) from exc
+    desktop = getattr(proc, "desktop", None) if hidden else None
     # Ownership is measured, never inferred from timing (found 2026-11-22: every Studio that appeared in this window was
     # recorded, so another lane's launch, the person's own Studio or a play-test server could be closed as this lane's).
     # A new process is this launch's only when its command line holds this place and it is not a play-test window.
@@ -863,19 +945,22 @@ def launch(exe, place, settle=8.0, port=None, hidden=False, copy_source=None):
     unread -= {p for p, _s in found} | set(skipped)
     rows = [{"pid": pid, "start": start, "spawnedPid": getattr(proc, "pid", None), "exe": exe, "args": args[1:],
              "place": place, "copySource": copy_source, "port": port, "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-             "hidden": bool(hidden)}
+             "hidden": bool(hidden), "desktop": desktop}
             for pid, start in found]
+    for row in rows:
+        _remember_launch(row)
     try:
         with _RecordLock():
             rest = [r for r in _read_records() if r.get("pending") != token]
             # no pid seen yet: keep the provisional record until it expires, so the Studio is still never taken for a test
             # window
-            _write_records(rest + (rows or [dict(r) for r in _read_records() if r.get("pending") == token]))
+            _write_records(rest + (rows or [dict(r, desktop=desktop) for r in _read_records()
+                                           if r.get("pending") == token]))
     except RecordsBusy as exc:
         exc.spawnedPid, exc.studioPids = getattr(proc, "pid", None), [r["pid"] for r in rows]
         raise
     out = {"spawnedPid": getattr(proc, "pid", None), "studioPids": [r["pid"] for r in rows], "args": args[1:],
-           "place": place, "t0": t0, "hidden": bool(hidden)}
+           "place": place, "t0": t0, "hidden": bool(hidden), "desktop": desktop}
     if skipped or unread:
         out["notTaken"] = ([{"pid": p, "why": w} for p, w in sorted(skipped.items())]
                            + [{"pid": p, "why": UNREAD + ": not recorded (ownership is read from it)"}
@@ -896,7 +981,7 @@ def _launch_mismatch(pid, place):
     if "-playTestSessionGuid" in cmd:
         return "a play-test window (-playTestSessionGuid), not an edit Studio"
     want = os.path.normcase(os.path.abspath(place)) if place else None
-    if want and want not in os.path.normcase(cmd.replace("/", "\\")):
+    if want and want not in os.path.normcase(cmd):
         return "its command line does not hold this launch's place file (another Studio started in the window)"
     return None
 
@@ -927,7 +1012,7 @@ def confirm_pid(candidates, place):
         if cmd is None:
             checks.append({"pid": pid, "taken": False, "why": "its command line could not be read"})
             continue
-        if want and want not in os.path.normcase(cmd.replace("/", "\\")):
+        if want and want not in os.path.normcase(cmd):
             checks.append({"pid": pid, "taken": False, "why": "its command line does not hold the place file"})
             continue
         checks.append({"pid": pid, "taken": True, "why": "a running Studio whose command line holds the place file"})
@@ -935,7 +1020,7 @@ def confirm_pid(candidates, place):
     return None, None, checks
 
 
-def adopt(pid, start, exe, args, place, port, copy_source=None):
+def adopt(pid, start, exe, args, place, port, copy_source=None, hidden=False, desktop=None):
     """Record a Studio found after launch()'s settle window (its provisional record would expire): rbx_close and every
     lane's play-probe cleanup then know it as launched. Never records a pid twice."""
     with _RecordLock():
@@ -944,8 +1029,9 @@ def adopt(pid, start, exe, args, place, port, copy_source=None):
             return False
         rows.append({"pid": pid, "start": start, "spawnedPid": None, "exe": exe, "args": args, "place": place,
                      "copySource": copy_source, "port": int(port), "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-                     "adopted": True})
+                     "adopted": True, "hidden": bool(hidden), "desktop": desktop})
         _write_records(rows)
+        _remember_launch(rows[-1])
     return True
 
 
@@ -1120,6 +1206,11 @@ def ours(port=None, explain=None):
             why(r, "a running Studio this record launched" + ("" if mine else ", for port %s, not port %s"
                                                                % (r.get("port") or D.DEFAULT_PORT, port)), taken=mine)
         _write_records(keep + pending)
+        for dropped in gone:
+            row = dropped["record"]
+            local = _LOCAL_HIDDEN.get(row.get("pid"))
+            if local and local.get("start") == row.get("start"):
+                _LOCAL_HIDDEN.pop(row["pid"], None)
     _note_gone(gone)
     if port is not None:
         return [r for r in keep if int(r.get("port") or D.DEFAULT_PORT) == int(port)]
@@ -1186,13 +1277,17 @@ def close(pid, discard, wait=20.0):
     if discard:
         TERMINATE(pid)
     else:
-        CLOSE_WINDOWS(pid)
+        try:
+            CLOSE_WINDOWS(pid)
+        except OSError as exc:
+            return {"closed": False, "pid": pid, "error": str(exc)}
     deadline = time.time() + wait
     while time.time() < deadline and IS_ALIVE(pid):
         time.sleep(0.25)
     alive = IS_ALIVE(pid)
     out = {"closed": not alive, "how": how, "stillRunning": alive}
     if not alive:
+        _LOCAL_HIDDEN.pop(pid, None)
         try:
             with _RecordLock():
                 _write_records([r for r in _read_records() if r.get("pid") != pid])
@@ -1342,10 +1437,13 @@ def archive_after_close(place, start):
     return [archive_recovery(stem, since=None if scratch else start)]
 
 
+@_on_desktop
 def _visible_titled(pid, title):
     """Visible top-level windows of pid whose title is exactly `title`."""
     import ctypes
     from ctypes import wintypes
+    if not _w32().available():
+        raise OSError("Window inspection needs Windows. Check the recovery dialog in Studio")
     user32 = ctypes.WinDLL("user32")
     hits = []
 
@@ -1356,7 +1454,7 @@ def _visible_titled(pid, title):
             buf = ctypes.create_unicode_buffer(256)
             user32.GetWindowTextW(hwnd, buf, 256)
             if buf.value == title:
-                hits.append(int(hwnd or 0))
+                hits.append(hwnd.value)
         return True
     _each_top(cb)
     return hits
@@ -1368,6 +1466,7 @@ def _visible_titled(pid, title):
 # searched (a whole-subtree walk of Studio takes most of a minute).
 _UIA_SCRIPT = r"""
 param([int]$ProcId)
+$ErrorActionPreference = "Stop"
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 $A = [System.Windows.Automation.AutomationElement]
@@ -1382,19 +1481,43 @@ foreach ($t in $A::RootElement.FindAll([System.Windows.Automation.TreeScope]::Ch
 
 
 def _uia_recovery_hwnds(pid):
+    """UI Automation's root belongs to its caller's desktop. Run the reader where the dialog was found."""
     import tempfile
-    path = os.path.join(tempfile.gettempdir(), "mifbridge_uia_recovery_%d.ps1" % os.getpid())
-    with open(path, "w", encoding="utf-8") as fh:
-        fh.write(_UIA_SCRIPT)
-    try:
-        p = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", path,
-                            "-ProcId", str(int(pid))], capture_output=True, text=True, timeout=60,
-                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    except (OSError, subprocess.SubprocessError):
-        return []
-    return [int(x.split()[1]) for x in p.stdout.splitlines() if x.startswith("HWND ") and x.split()[1].isdigit()]
+    desktop = _w32().selected_desktop()
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, "recovery.ps1")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(_UIA_SCRIPT)
+        args = ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", path,
+                "-ProcId", str(int(pid))]
+        if desktop:
+            log = os.path.join(folder, "result.txt")
+            # The open desktop handle keeps the desktop alive while the reader attaches.
+            proc = _hidden_desktop().start_hidden(args, desktop=desktop, log_path=log)
+            try:
+                code = proc.wait(60)
+                if code is None:
+                    proc.kill()
+                    proc.wait(5)
+                    raise OSError("UI Automation timed out on desktop %r. Check the dialog and retry" % desktop)
+            finally:
+                proc.close()
+            with open(log, encoding="utf-8", errors="replace") as fh:
+                output = fh.read()
+        else:
+            try:
+                p = subprocess.run(args, capture_output=True, text=True, timeout=60,
+                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            except subprocess.SubprocessError as exc:
+                raise OSError("UI Automation failed. Check the dialog in Studio and retry: %s" % exc) from exc
+            code, output = p.returncode, p.stdout
+        if code:
+            raise OSError("UI Automation exited %s on %s. Check the dialog in Studio and retry"
+                          % (code, desktop or "the current desktop"))
+        return [int(x[5:]) for x in output.splitlines() if x.startswith("HWND ") and x[5:].isdigit()]
 
 
+@_on_desktop
 def find_recovery_dialog(pid):
     """The hwnd of the Auto Recovery dialog in Studio pid, or None: a visible top-level window of that pid titled
     "RobloxStudio" (cheap, every poll) that UI Automation then names as the AutoRecovery RecoveryPrompt."""
@@ -1403,17 +1526,25 @@ def find_recovery_dialog(pid):
         return None
     named = _uia_recovery_hwnds(pid)
     hit = [h for h in cands if h in named]
+    if len(hit) > 1:
+        raise OSError("More than one recovery dialog was found for pid %s. Check them in Studio" % pid)
     return hit[0] if hit else None
 
 
 FIND_RECOVERY_DIALOG = find_recovery_dialog
 
 
-def ignore_point(w, h, rgba):
+# Add a release only after measuring its dialog. The colours are the captured RGB fills.
+RECOVERY_LAYOUTS = {
+    "0.748": {"background": (32, 34, 39), "review": (51, 95, 255), "ignore": (53, 56, 64)},
+}
+
+
+def ignore_point(w, h, rgba, measured_look=False):
     """Where the dialog's Ignore button is, in its content's pixels: the plain (not blue) button to the right of the blue
     Review button on the same row (0.748's layout, RB2723). Returns ((x, y), None) or (None, why). Never a blue pixel:
     no Review button found, or nothing plain right of it, is a refusal, not a guess."""
-    if not w or not h or len(rgba) < w * h * 4:
+    if w < 3 or h < 3 or len(rgba) < w * h * 4:
         return None, "no pixels"
 
     def px(x, y):
@@ -1447,54 +1578,137 @@ def ignore_point(w, h, rgba):
     pt = ((run[0] + run[-1]) // 2, (y0 + y1) // 2)
     if blue(px(*pt)):
         return None, "the point found is blue"
+    if measured_look:
+        # Require the measured fills as well as the button order on an unfamiliar release.
+        # Count across the buttons so lettering over their centres does not decide the match.
+        for layout in RECOVERY_LAYOUTS.values():
+            if bg != layout["background"]:
+                continue
+            review = sum(px(x, y) == layout["review"] for x, y in bx)
+            ignore = sum(px(x, y) == layout["ignore"] for x in run for y in rows)
+            if review >= max(100, len(bx) * 0.5) and ignore >= max(100, len(run) * len(rows) * 0.3):
+                break
+        else:
+            return None, "the button colours do not match a measured layout"
     return pt, None
 
 
-def answer_ignore(hwnd, wait=5.0, draw_wait=8.0):
-    """Press Ignore in the Auto Recovery dialog hwnd: its content window (a native Qt child) is drawn with PrintWindow,
-    ignore_point finds the button, and a click is POSTED to that child window - no mouse move, no focus change. Returns
-    {answered, point, why?}; answered only when the dialog is gone afterwards."""
+def answer_ignore(hwnd, wait=5.0, draw_wait=8.0, version=None):
+    """Post Ignore only to the one visible dialog child whose drawing and client rectangle agree."""
     import ctypes
     from ctypes import wintypes
-    user32 = ctypes.WinDLL("user32")
-    kids = []
-    proto = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-    user32.EnumChildWindows(wintypes.HWND(hwnd), proto(lambda c, _lp: kids.append(int(c or 0)) or True), 0)
-    if not kids:
-        return {"answered": False, "why": "the dialog has no content window"}
-    child = kids[0]
-    rc = wintypes.RECT()
-    user32.GetClientRect(wintypes.HWND(child), ctypes.byref(rc))
-    w, h = rc.right - rc.left, rc.bottom - rc.top
-    if w <= 0 or h <= 0:
-        return {"answered": False, "why": "the content window has no size"}
-    # the window shows before its content is drawn (RB2723: found at once, it read as plain background), so read it
-    # again until the buttons are there
-    pt, why, tries, until = None, None, 0, time.time() + draw_wait
+    u = ctypes.WinDLL("user32")
+    dialog = wintypes.HWND(hwnd)
+    version = str(version or "unknown")
+    release = ".".join(version.split(".")[:2])
+    measured = release in RECOVERY_LAYOUTS
+    result = {"answered": False, "studioVersion": version, "reads": 0}
+    owner = wintypes.DWORD()
+    u.GetWindowThreadProcessId(dialog, ctypes.byref(owner))
+
+    def refuse(why):
+        prefix = "Studio %s" % version
+        if not measured:
+            prefix += " has no measured layout"
+        return dict(result, why="%s: %s. Check the recovery dialog in Studio" % (prefix, why))
+
+    def rect(child):
+        rc = wintypes.RECT()
+        if u.GetWindowRect(child, ctypes.byref(rc)):
+            return rc.left, rc.top, rc.right, rc.bottom
+        return None
+
+    def client_point(child, box, pt):
+        # PrintWindow includes the frame. Posted mouse coordinates start at the client area's origin.
+        x, y = box[0] + pt[0], box[1] + pt[1]
+        if not (box[0] <= x < box[2] and box[1] <= y < box[3]):
+            return None
+        p, rc = wintypes.POINT(x, y), wintypes.RECT()
+        if not u.ScreenToClient(child, ctypes.byref(p)) or not u.GetClientRect(child, ctypes.byref(rc)):
+            return None
+        if rc.left <= p.x < rc.right and rc.top <= p.y < rc.bottom and p.x <= 32767 and p.y <= 32767:
+            return p.x, p.y
+        return None
+
+    def belongs(child):
+        pid = wintypes.DWORD()
+        u.GetWindowThreadProcessId(child, ctypes.byref(pid))
+        return owner.value and pid.value == owner.value and u.IsChild(dialog, child) and u.IsWindowVisible(child)
+
+    until = time.time() + draw_wait
     while True:
-        tries += 1
-        pt, why = ignore_point(*_print_hwnd(child, w, h))
-        if pt is not None or time.time() >= until:
-            break
+        result["reads"] += 1
+        kids = []
+        visit = _w32().WNDENUMPROC(lambda c, _lp: kids.append(c) or True)
+        u.EnumChildWindows(dialog, visit, 0)
+        matches, unread = [], []
+        why = "no visible child holds both buttons and the click point"
+        for handle in kids:
+            child = wintypes.HWND(handle)
+            if not belongs(child):
+                continue
+            box = rect(child)
+            if box is None:
+                unread.append(handle)
+                continue
+            w, h = box[2] - box[0], box[3] - box[1]
+            if w < 3 or h < 3:
+                continue
+            image = _print_hwnd(handle, w, h)
+            if not image or image[:2] != (w, h):
+                unread.append(handle)
+                continue
+            pt, reason = ignore_point(*image)
+            if pt is None:
+                why = "no matching child: %s" % reason
+                continue
+            local = client_point(child, box, pt)
+            if local is None:
+                why = "no matching child contains the click point in its client rectangle"
+                continue
+            matches.append((handle, box, pt, local, image))
+        if len(matches) > 1:
+            return refuse("more than one child (%d) holds the buttons and click point" % len(matches))
+        if len(matches) == 1 and not unread:
+            handle, box, pt, local, image = matches[0]
+            if measured:
+                result["rule"] = "measured-version"
+                break
+            checked, reason = ignore_point(*image, measured_look=True)
+            if checked == pt:
+                result["rule"] = "unique-measured-look"
+                break
+            why = reason
+        if unread:
+            why = "cannot prove a unique match because %d child pictures or rectangles could not be read" % len(unread)
+        if time.time() >= until:
+            return refuse(why)
+        # The content can be blank when the dialog first appears. Children can change while it draws.
         time.sleep(0.5)
-    if pt is None:
-        return {"answered": False, "why": "%s (%d reads over %ss)" % (why, tries, draw_wait)}
-    lp = (pt[1] << 16) | (pt[0] & 0xFFFF)
-    for msg, wp in ((0x0200, 0), (0x0201, 1), (0x0202, 0)):     # WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP
-        user32.PostMessageW(wintypes.HWND(child), msg, wp, lp)
+
+    child = wintypes.HWND(handle)
+    if (not u.IsWindowVisible(dialog) or not belongs(child) or rect(child) != box
+            or client_point(child, box, pt) != local):
+        return refuse("the selected child moved or disappeared before the click")
+    result.update(child=handle, point=list(local))
+    lp = (local[1] << 16) | (local[0] & 0xFFFF)
+    for msg, wp in ((0x0200, 0), (0x0201, 1), (0x0202, 0)):
+        if not u.PostMessageW(child, msg, wp, lp):
+            return refuse("the window rejected mouse message %s" % hex(msg))
         time.sleep(0.06)
     deadline = time.time() + wait
-    while time.time() < deadline and user32.IsWindowVisible(wintypes.HWND(hwnd)):
+    while time.time() < deadline and u.IsWindowVisible(dialog):
         time.sleep(0.2)
-    gone = not user32.IsWindowVisible(wintypes.HWND(hwnd))
-    return {"answered": gone, "point": list(pt), "reads": tries, **({} if gone else {"why": "the dialog was still showing %ss after the "
-                                                                         "click" % wait})}
+    if u.IsWindowVisible(dialog):
+        return refuse("the dialog was still showing %ss after the click" % wait)
+    return dict(result, answered=True)
 
 
 ANSWER_IGNORE = answer_ignore
 
 
-def watch_recovery_dialog(pid, place, t0, until=None):
+@_on_desktop
+def watch_recovery_dialog(pid, place, t0, until=None, version=None):
     """After rbx_launch: watch Studio pid (the one this launch started, confirmed by its command line) until
     t0 + RECOVERY_WATCH_SECONDS for the Auto Recovery dialog. On the scratch place, answer Ignore (never Review) and say
     which files that moved; on any other place leave it for the person, saying why. Returns {shown, ...}."""
@@ -1513,7 +1727,7 @@ def watch_recovery_dialog(pid, place, t0, until=None):
                 "why": "the dialog names %s's recovery files, which are not provably MifBridge's (a copy keeps the "
                        "person's file name): left for the person" % stem}
     before = recovery_files(stem)
-    r = ANSWER_IGNORE(hwnd)
+    r = ANSWER_IGNORE(hwnd) if version is None else ANSWER_IGNORE(hwnd, version=version)
     return dict(r, shown=True, pid=pid, button="Ignore", filesBefore=before, filesAfter=recovery_files(stem))
 
 
@@ -1574,6 +1788,9 @@ def read_test_log(path, max_lines=400):
         out["last"] = t
         last_creator = None
         if chan in _CREATOR:
+            if chan == "CreatorOutput" and re.fullmatch(r"MIFPROBE_START [0-9a-f]{16}", msg):
+                out.setdefault("probeNonce", msg.split()[1])
+                continue
             kind = _CREATOR[chan]
             if chan == "CreatorOutput" and msg.startswith("Info: "):
                 kind = "MessageInfo"                           # a stack trace's Begin/Script/End lines
@@ -1778,8 +1995,14 @@ PROC_START = _proc_start
 
 
 def _proc_gone(pid):
-    """True only when pid certainly names no running process: psutil says so, or Win32 OpenProcess refuses the pid as
-    invalid (ERROR_INVALID_PARAMETER), or the process has exited. Access denied, or anything else, is not "gone"."""
+    """True only when pid certainly names no running process. Access denied or an unreadable state is not "gone"."""
+    if os.name != "nt":
+        import mif_childproc
+        try:
+            pid = int(pid)
+        except (TypeError, ValueError):
+            return False
+        return pid > 0 and mif_childproc.posix_image(pid, unknown="?") is None
     try:
         import psutil
         return not psutil.pid_exists(int(pid))
@@ -1788,14 +2011,6 @@ def _proc_gone(pid):
     except Exception:  # noqa: BLE001
         return False
     try:
-        if os.name != "nt":
-            try:
-                os.kill(int(pid), 0)
-                return False
-            except ProcessLookupError:
-                return True
-            except OSError:
-                return False
         import ctypes
         from ctypes import wintypes
         W = _w32()
@@ -1826,9 +2041,10 @@ def _holder_state(h, now=None):
     if not isinstance(h, dict) or not isinstance(h.get("pid"), int):
         return "dead"
     st = PROC_START(h["pid"])
+    # On POSIX psutil can still read a zombie's start time.
+    if (st is None or os.name != "nt") and PROC_GONE(h["pid"]):
+        return "dead"
     if st is None:
-        if PROC_GONE(h["pid"]):
-            return "dead"
         since = h.get("since")
         now = time.time() if now is None else now
         if isinstance(since, (int, float)) and not isinstance(since, bool) and now - since < PLAY_LOCK_UNVERIFIED_SECONDS:
@@ -1892,9 +2108,16 @@ def _waiter_live(name, e, now):
             return now - os.path.getmtime(os.path.join(play_queue_path(), name)) < 10
         except OSError:
             return False
-    if not _holder_alive(e):
-        return False
     until = e.get("until")
+    state = _holder_state(e, now)
+    if state == "expired":
+        # A waiter can ask for 3600 seconds, longer than an unverifiable holder may keep the lock.
+        since = e.get("since")
+        return (isinstance(since, (int, float)) and not isinstance(since, bool)
+                and isinstance(until, (int, float)) and now <= until + QUEUE_GRACE
+                and now - since <= 3600 + QUEUE_GRACE)
+    if state == "dead":
+        return False
     return not isinstance(until, (int, float)) or now <= until + QUEUE_GRACE
 
 

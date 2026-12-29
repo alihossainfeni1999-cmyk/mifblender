@@ -20,6 +20,7 @@ import bmesh
 import bpy
 from mathutils import Vector
 
+from .ops_common import own_layers
 from .ops_common import (remove_objects, MifOpError, finite_float, finite_floats, finite_int, get_object, mesh_counts, reject_unknown,
                          require_editable, rnd, shared_data_note, simulation_guard, take, take_bool, take_float,
                          take_int)
@@ -3108,7 +3109,7 @@ def op_add_inner_layer(params):
         bm.normal_update()
         if join == "OBJECT":
             target = obj.copy()
-            target.data = obj.data.copy()
+            target.data = own_layers(obj.data.copy())
             target.name = new_name
             target.data.name = new_name
             for coll in obj.users_collection:
@@ -4454,7 +4455,7 @@ def _acc_params(params, obj):
 def _acc_cage(obj, dens, margin, name):
     """A closed low-poly cage round the accessory: its base mesh pushed margin out along the normals, voxel-remeshed
     at dens. Returns the linked cage object (world transform of the accessory)."""
-    me = obj.data.copy()
+    me = own_layers(obj.data.copy())
     me.name = name
     bm = bmesh.new()
     try:
@@ -4476,7 +4477,7 @@ def _acc_cage(obj, dens, margin, name):
     mod.adaptivity = 0.0
     bpy.context.view_layer.update()
     dg = bpy.context.evaluated_depsgraph_get()
-    new = bpy.data.meshes.new_from_object(cage.evaluated_get(dg))
+    new = own_layers(bpy.data.meshes.new_from_object(cage.evaluated_get(dg)))
     cage.modifiers.remove(mod)
     cage.data = new
     bpy.data.meshes.remove(me)
@@ -6706,7 +6707,7 @@ def _loft_last(params):
                                        **({"collection": params["collection"]} if params.get("collection") else {})})
             made.append(shaft_r.get("name"))
     except Exception:
-        remove_objects([bpy.data.objects[n] for n in made if n and n in bpy.data.objects])
+        remove_objects([bpy.data.objects.get(n) for n in made if n])
         raise
     return {"ok": True, "op": "loft_garment", "mode": "LAST", "name": upper.get("name"), "upper": upper,
             "sole": sole_r, "shaft": shaft_r, "ground": round(ground, 6), "stations": stations,
@@ -8359,7 +8360,7 @@ def op_displace_by_rule(params):
                            "verticesMoved": moved, "deepest": round(deepest, 9)})
         target = src
         if name is not None:
-            me = src.data.copy()
+            me = own_layers(src.data.copy())
             target = bpy.data.objects.new(name, me)
             for col in src.users_collection:
                 col.objects.link(target)
@@ -10439,7 +10440,7 @@ def op_recipe_fit_outfit(params):
 
         # ---- the copy: the garment's data and modifiers, its Armature modifiers dropped (step 3 adds ours) --------
         copy = gar.copy()
-        copy.data = gar.data.copy()
+        copy.data = own_layers(gar.data.copy())
         for c in gar.users_collection:
             c.objects.link(copy)
         if not gar.users_collection:
@@ -11177,7 +11178,7 @@ def op_conform_sheet(params):
         reply["panelThickness"] = round(max(hh) - min(hh), 6)
         target = src
         if name is not None:
-            me = src.data.copy()
+            me = own_layers(src.data.copy())
             target = bpy.data.objects.new(name, me)
             for col in src.users_collection:
                 col.objects.link(target)
@@ -11493,7 +11494,7 @@ def op_cell_pattern(params):
         area = sum(f.calc_area() for f in bm.faces)
         target = src
         if name is not None:
-            me = src.data.copy()
+            me = own_layers(src.data.copy())
             target = bpy.data.objects.new(name, me)
             for col in src.users_collection:
                 col.objects.link(target)

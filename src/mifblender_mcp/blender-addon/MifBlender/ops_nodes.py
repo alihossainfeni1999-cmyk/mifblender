@@ -1427,7 +1427,7 @@ def _coerce_input(node, sock, key, val, tail):
       * a list SHORTER than the socket - {"Scale": [3.0]} into a Mapping node - wrote x alone,
         left [3.0, 1.0, 1.0], and echoed [3.0] back as applied.
     So a list is converted whole: finite numbers only, and exactly as many as the socket holds.
-    The one short form accepted is [r, g, b] into a COLOUR socket, which keeps the alpha it has -
+    The short forms accepted are one number into a COLOUR socket (that grey) and [r, g, b], each keeping the alpha it has -
     what the old element-wise write did, what ops_material._coerce_socket already accepts, and the
     only shortening every caller in this repo actually sends.
 
@@ -1460,6 +1460,15 @@ def _coerce_input(node, sock, key, val, tail):
             return tuple(nums)
         if isinstance(val, bool):
             return val
+        cur = getattr(sock, "default_value", None)
+        if isinstance(val, (int, float)) and not isinstance(cur, str) and hasattr(cur, "__len__"):
+            # ONE NUMBER ON A COLOUR IS GREY (found 2026-12-13): 0.83 into a Mix node's Color2 went to Blender as a float
+            # and came back "bpy_struct: item.attr = val:". A vector has no such reading, so it is named instead.
+            if sock.bl_idname.startswith("NodeSocketColor") and len(cur) == 4:
+                grey = finite_float(val, key)
+                return (grey, grey, grey, float(cur[3]))
+            raise MifOpError("input '%s' of '%s' (%s) takes a list of %d numbers, got the single number %r."
+                             % (key, node.name, sock.bl_idname, len(cur), val))
         return _socket_value(sock.bl_idname, key, val, "'%s'" % node.name, tail)
     except MifOpError as exc:
         # THE CALLER'S TAIL ON EVERY REFUSAL. finite_float and finite_floats word their own messages

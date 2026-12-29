@@ -44,7 +44,7 @@ import tempfile
 
 import bpy
 
-from .ops_common import MifOpError, get_object, reject_unknown, take, take_bool, take_float, take_int
+from .ops_common import MifOpError, abs_output_path, check_output_path, get_object, reject_unknown, take, take_bool, take_float, take_int
 
 
 def _r(v, places=6):
@@ -1142,7 +1142,8 @@ def _skel_binding():
 
 # ================================================================================================ io_roundtrip_check
 
-IO_ROUNDTRIP_CHECK_PARAMS = ("objects", "object", "name", "format", "file", "tolerance")
+IO_ROUNDTRIP_CHECK_PARAMS = ("objects", "object", "name", "format", "file", "tolerance", "pose", "picture",
+                             "pictureWidth", "view")
 _RT_FORMATS = (".fbx", ".glb", ".gltf", ".obj", ".usd", ".usda", ".usdc", ".abc", ".ply", ".stl")
 _RT_MESH_ONLY = (".obj", ".ply", ".stl")
 _RT_TOL = 1e-4               # design choice: a size may differ by this share of the object's largest side
@@ -1229,6 +1230,184 @@ def _rt_measure(obj, deps):
     return row
 
 
+_RT_VIEWS = {"FRONT": (0, -1, 0), "BACK": (0, 1, 0), "RIGHT": (1, 0, 0), "LEFT": (-1, 0, 0)}
+
+
+def _rt_pose_spec(params, objs, tail):
+    """pose [{bone, axis (world X/Y/Z), degrees}] checked against the rigs being sent, or None."""
+    raw = params.get("pose")
+    if raw is None:
+        if params.get("picture") is not None:
+            raise MifOpError("picture draws the posed copies - pass pose [{bone, axis, degrees}] too. %s" % tail)
+        return None
+    if not isinstance(raw, list) or not raw or not all(isinstance(r, dict) for r in raw):
+        raise MifOpError("pose is a non-empty list of {bone, axis (world X, Y or Z), degrees}. %s" % tail)
+    rigs = {o for o in objs if o.type == "ARMATURE"}
+    for o in objs:
+        if o.type == "MESH":
+            rigs |= {m.object for m in o.modifiers if m.type == "ARMATURE" and m.object}
+    if len(rigs) != 1:
+        raise MifOpError("pose turns the bones of one rig, and these objects have %d (%s). %s"
+                         % (len(rigs), sorted(r.name for r in rigs), tail))
+    rig = rigs.pop()
+    if not any(o.type == "MESH" for o in objs):
+        raise MifOpError("pose compares posed meshes and only a rig was given. %s" % tail)
+    depth = {b.name: len(b.parent_recursive) for b in rig.data.bones}
+    out = []
+    for r in raw:
+        extra = set(r) - {"bone", "axis", "degrees"}
+        bone, axis, deg = r.get("bone"), str(r.get("axis", "X")).upper(), r.get("degrees")
+        if extra or axis not in ("X", "Y", "Z") or isinstance(deg, bool) or not isinstance(deg, (int, float)) \
+                or not math.isfinite(deg) or not 0 < abs(deg) <= 180:
+            raise MifOpError("a pose row is {bone, axis (world X, Y or Z), degrees (-180 to 180, not 0)}, got %r. %s"
+                             % (r, tail))
+        if bone not in depth:
+            raise MifOpError("'%s' has no bone %r to pose. %s" % (rig.name, bone, tail))
+        out.append((bone, axis, float(deg)))
+    out.sort(key=lambda r: depth[r[0]])                         # a parent turns before its children
+    return {"rig": rig, "rows": out}
+
+
+def _rt_posed(rig, meshes, rows, np):
+    """{object name: (rest N x 3, posed N x 3, triangles)} with rig at rest and then turned by rows about WORLD axes through
+    each bone's own head, so the two copies are turned alike whatever way an importer aims its bones. The rig's pose and
+    action are put back."""
+    from mathutils import Matrix                                # noqa: PLC0415
+    from .ops_weights import _eval_mesh, _pose_restore, _pose_snapshot  # noqa: PLC0415
+    snap = _pose_snapshot(rig)
+    ad = rig.animation_data
+    act, slot = (ad.action, getattr(ad, "action_slot", None)) if ad else (None, None)
+    layer = bpy.context.view_layer
+    posable = {b.name for b in rig.pose.bones}
+    missing = [b for b, _a, _d in rows if b not in posable]
+    try:
+        if act:
+            ad.action = None
+        for pb in rig.pose.bones:
+            pb.matrix_basis = Matrix.Identity(4)
+        layer.update()
+        rest = {o.name: _eval_mesh(o, np)[0] for o in meshes}
+        for bone, axis, deg in rows:
+            pb = rig.pose.bones.get(bone)
+            if pb is None:
+                continue
+            mw = rig.matrix_world
+            head = mw @ pb.head
+            turn = Matrix.Translation(head) @ Matrix.Rotation(math.radians(deg), 4, axis) @ Matrix.Translation(-head)
+            pb.matrix = mw.inverted() @ turn @ mw @ pb.matrix
+            layer.update()
+        out = {}
+        for o in meshes:
+            co, tri = _eval_mesh(o, np)
+            out[o.name] = (rest[o.name], co, tri)
+        return out, missing
+    finally:
+        if act:
+            ad.action = act
+            if slot is not None:
+                ad.action_slot = slot
+        _pose_restore(rig, snap)
+        layer.update()
+
+
+def _rt_farthest(a, b):
+    """The largest distance from a point of either list to the nearest of the other: formats split and reorder vertices, so
+    an index means nothing across a file."""
+    from mathutils.kdtree import KDTree                         # noqa: PLC0415
+    worst = 0.0
+    for x, y in ((a, b), (b, a)):
+        tree = KDTree(len(y))
+        for i, v in enumerate(y):
+            tree.insert(v, i)
+        tree.balance()
+        worst = max([worst] + [tree.find(v)[2] for v in x])
+    return worst
+
+
+def _rt_picture(path, rows, view, width, np):
+    """One PNG: every posed mesh in a row, the source above and what came back below, in plain clay from one side."""
+    from mathutils import Vector                                # noqa: PLC0415
+    from . import drawcheck                                     # noqa: PLC0415
+    look = Vector(_RT_VIEWS[view])
+    right = Vector((0, 0, 1)).cross(look)
+    r_np = np.array(right)
+    made = []
+    wide = max(max(float((c @ r_np).max() - (c @ r_np).min()) for c, _t in pair if len(c)) for pair in rows)
+    tall = max(max(float(c[:, 2].max() - c[:, 2].min()) for c, _t in pair if len(c)) for pair in rows)
+    sx, sz = wide * 1.15 or 1.0, tall * 1.15 or 1.0
+    try:
+        scene = bpy.data.scenes.new("MifRoundtripPicture")
+        made.append((bpy.data.scenes, scene))
+        mat = bpy.data.materials.new("MifRoundtripClay")
+        made.append((bpy.data.materials, mat))
+        mat.use_nodes = True
+        bsdf = next(n for n in mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED")
+        bsdf.inputs["Base Color"].default_value = (0.6, 0.56, 0.52, 1)
+        bsdf.inputs["Roughness"].default_value = 0.8
+        for col, pair in enumerate(rows):
+            for line, (co, tri) in enumerate(pair):
+                if not len(co):
+                    continue
+                mid = right * float(((co @ r_np).max() + (co @ r_np).min()) / 2)
+                shift = np.array(right * (col * sx) - mid) + np.array([0, 0, -line * sz - float(co[:, 2].min())])
+                me = bpy.data.meshes.new("MifRoundtripPicture")
+                made.append((bpy.data.meshes, me))
+                me.from_pydata((co + shift).tolist(), [], tri.tolist())
+                me.materials.append(mat)
+                ob = bpy.data.objects.new("MifRoundtripPicture", me)
+                made.insert(0, (bpy.data.objects, ob))
+                scene.collection.objects.link(ob)
+        world = bpy.data.worlds.new("MifRoundtripPicture")
+        made.append((bpy.data.worlds, world))
+        world.use_nodes = True
+        bg = next(n for n in world.node_tree.nodes if n.type == "BACKGROUND")
+        bg.inputs["Color"].default_value = (0.05, 0.055, 0.065, 1)
+        scene.world = world
+        sun = bpy.data.lights.new("MifRoundtripPicture", "SUN")
+        made.append((bpy.data.lights, sun))
+        sun.energy = 3.0
+        sob = bpy.data.objects.new("MifRoundtripPicture", sun)
+        made.insert(0, (bpy.data.objects, sob))
+        sob.rotation_euler = (-(look + right * 0.7 + Vector((0, 0, 0.9)))).to_track_quat("-Z", "Y").to_euler()
+        scene.collection.objects.link(sob)
+        cd = bpy.data.cameras.new("MifRoundtripPicture")
+        made.append((bpy.data.cameras, cd))
+        cam = bpy.data.objects.new("MifRoundtripPicture", cd)
+        made.insert(0, (bpy.data.objects, cam))
+        scene.collection.objects.link(cam)
+        scene.camera = cam
+        w, h = sx * len(rows), sz * 2
+        height = min(8192, max(16, int(round(width * h / w))))
+        cd.type = "ORTHO"
+        cd.sensor_fit = "HORIZONTAL"
+        cd.ortho_scale = max(w, h * width / height)
+        depth = max(float(np.abs(c).max()) for pair in rows for c, _t in pair if len(c)) * 4 + w + h
+        cam.location = right * ((len(rows) - 1) * sx / 2) + Vector((0, 0, tall - sz + (sz - tall) / 2)) + look * depth
+        cam.rotation_euler = (-look).to_track_quat("-Z", "Y").to_euler()
+        cd.clip_start, cd.clip_end = depth * 1e-3, depth * 3
+        r = scene.render
+        engines = [e.identifier for e in type(r).bl_rna.properties["engine"].enum_items]
+        r.engine = next((e for e in ("BLENDER_EEVEE_NEXT", "BLENDER_EEVEE") if e in engines), r.engine)
+        r.resolution_x, r.resolution_y, r.resolution_percentage = width, height, 100
+        r.image_settings.file_format = "PNG"
+        r.filepath = path
+        scene.cycles.samples = 16
+        scene.eevee.taa_render_samples = 16
+        with drawcheck.engine(scene) as instead:
+            bpy.ops.render.render(write_still=True, scene=scene.name)
+        if not os.path.isfile(path):
+            raise MifOpError("the picture was not written to %s; the comparison itself ran, ask again without picture."
+                             % path)
+        return {"file": path, "width": width, "height": height, "view": view,
+                "rows": ["source, posed", "imported, posed"], **(instead or {})}
+    finally:
+        for coll, idb in made:
+            try:
+                coll.remove(idb)
+            except (ReferenceError, RuntimeError):
+                pass
+
+
 def op_io_roundtrip_check(params):
     """Export objects to a format, import the file back into this scene, and compare each object with what came back -
     size and position, triangles, UV layers, materials, shape keys, vertex groups, bones and active actions - then remove everything
@@ -1243,6 +1422,11 @@ def op_io_roundtrip_check(params):
                                      a design choice). Active object, pose and shape-key actions are compared by
                                      frame range (absolute tolerance) and channel values at five equally spaced times
                                      including both ends (absolute and relative tolerance).
+      pose (list)                    [{bone, axis, degrees}]: also turn these bones about WORLD axes on the source rig and on
+                                     the one that came back, and compare every mesh vertex by vertex as posed. A size at
+                                     rest says nothing of weights lost on the way. Send the levels of detail together.
+      picture (str), view (FRONT|BACK|LEFT|RIGHT), pictureWidth (int, 1600)   a PNG of the posed meshes side by side, the
+                                     source above and the imported copies below
     """
     tail = "NOTHING was written."
     reject_unknown(params, IO_ROUNDTRIP_CHECK_PARAMS, "io_roundtrip_check")
@@ -1270,6 +1454,22 @@ def op_io_roundtrip_check(params):
     tol = take_float(params, "tolerance", default=_RT_TOL)
     if not 0.0 < tol < 1.0:
         raise MifOpError("tolerance is a share above 0 and below 1, got %g. %s" % (tol, tail))
+    pose = _rt_pose_spec(params, objs, tail)
+    if pose and ext in _RT_MESH_ONLY:
+        raise MifOpError("%s carries no rig, so nothing that comes back can be posed. %s" % (fmt.upper(), tail))
+    view = str(take(params, "view", default="FRONT", kind=str)).upper()
+    pic_w = take_int(params, "pictureWidth", default=1600)
+    if view not in _RT_VIEWS or not 64 <= pic_w <= 8192:
+        raise MifOpError("view is one of %s and pictureWidth 64-8192. %s" % (", ".join(_RT_VIEWS), tail))
+    picture = None
+    if params.get("picture") is not None:
+        raw = take(params, "picture", kind=str)
+        picture = abs_output_path(raw)
+        if not picture.lower().endswith(".png"):
+            raise MifOpError("picture is a .png path, got %r. %s" % (raw, tail))
+        check_output_path(raw, picture)
+        os.makedirs(os.path.dirname(picture), exist_ok=True)
+    posed_rows, posed_note, drawn = {}, None, None
     keep_file = params.get("file") is not None
     tmp = None
     if keep_file:
@@ -1311,6 +1511,8 @@ def op_io_roundtrip_check(params):
             for o in created:
                 if o.type in ("MESH", "ARMATURE"):
                     back.setdefault(_SUFFIX.sub("", o.name), []).append((o.name, _rt_measure(o, deps)))
+            if pose:
+                posed_rows, posed_note, drawn = _rt_compare_posed(pose, objs, created, tol, picture, view, pic_w)
         finally:
             cleanup = _rt_cleanup(objs_before, data_before)
     finally:
@@ -1328,6 +1530,8 @@ def op_io_roundtrip_check(params):
             continue
         imp_name, imp = got[0]
         cmp = _rt_compare(src, imp, tol)
+        if name in posed_rows:
+            cmp.append(posed_rows[name])
         for c in cmp:
             if c["kept"] is False:
                 lost.append({"object": name, "property": c["property"], "source": c["source"],
@@ -1339,11 +1543,47 @@ def op_io_roundtrip_check(params):
             "importedWith": "bl_import_mesh" if ext in (".fbx", ".glb", ".gltf") else "bl_import_scene",
             "objects": rows, "lost": lost, "allKept": not lost, "tolerance": tol,
             "exportNotes": {k: wrote.get(k) for k in ("notCarried", "shapeKeysDropped", "warnings") if wrote.get(k)}
-            or None, "cleanup": cleanup,
+            or None, "cleanup": cleanup, **({"pose": posed_note} if pose else {}), **({"picture": drawn} if drawn else {}),
             "rule": "each property is read off the evaluated object in world space before the export and off the "
                     "imported copy after; a property the source has and the copy lacks is lost; a vertex count is not "
                     "compared (formats split vertices at seams), triangles are. Active actions compare frame ranges "
                     "and F-curve samples at corresponding quarters of each range, by RNA path and index."}
+
+
+def _rt_compare_posed(pose, objs, created, tol, picture, view, width):
+    """({object: compare row}, what was posed, the picture) - the source rig and the imported one turned alike."""
+    import numpy as np                                          # noqa: PLC0415
+    rig, rows = pose["rig"], pose["rows"]
+    meshes = [o for o in objs if o.type == "MESH"]
+    src, _m = _rt_posed(rig, meshes, rows, np)
+    pairs, back = {}, {}
+    for o in created:
+        if o.type == "MESH":
+            pairs.setdefault(_SUFFIX.sub("", o.name), o)
+    rigs = [o for o in created if o.type == "ARMATURE"]
+    got = {o.name: pairs.get(o.name) or pairs.get(_SUFFIX.sub("", o.name)) for o in meshes}
+    missing = []
+    if len(rigs) == 1:
+        back, missing = _rt_posed(rigs[0], [g for g in got.values() if g is not None], rows, np)
+    out, sheet = {}, []
+    for o in meshes:
+        rest, co, tri = src[o.name]
+        side = max(float(np.ptp(rest, axis=0).max()), 1e-9) if len(rest) else 1.0
+        moved = float(np.linalg.norm(co - rest, axis=1).max()) if len(co) == len(rest) and len(co) else None
+        other = back.get(got[o.name].name) if got[o.name] is not None else None
+        far = _rt_farthest(co, other[1]) if other is not None and len(co) and len(other[1]) else None
+        # a pose that moves nothing proves nothing: neither kept nor lost
+        still = moved is not None and moved <= tol * side
+        out[o.name] = {"property": "posed", "source": {"vertices": len(co), "movedByPose": _r(moved) if moved is not None else None},
+                       "imported": {"vertices": len(other[1]), "farthestFromSource": _r(far)} if far is not None else None,
+                       "kept": None if still else far is not None and far <= tol * side}
+        empty = (np.zeros((0, 3)), np.zeros((0, 3), dtype=np.int64))
+        sheet.append(((co, tri), other[1:] if other is not None else empty))
+    note = {"rig": rig.name, "bones": [{"bone": b, "axis": "world " + a, "degrees": d} for b, a, d in rows],
+            "importedRigs": len(rigs), "bonesMissing": missing or None}
+    if all(r["kept"] is None for r in out.values()):
+        note["warning"] = "the pose moved none of these meshes, so it proved nothing: turn a bone they are weighted to"
+    return out, note, _rt_picture(picture, sheet, view, width, np) if picture else None
 
 
 def _rt_compare(src, imp, tol):

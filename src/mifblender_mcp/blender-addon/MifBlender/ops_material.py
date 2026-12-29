@@ -39,6 +39,7 @@ import time
 
 import bpy
 
+from . import colorbake, stampsheet
 from .ops_common import (set_data_colorspace, colorspace_set, abs_output_path, MifOpError, assign_id_name, check_output_path, exclude_rows, finite_float, finite_floats, get_object, 
                          jsonable, limit_rows, reject_unknown, rnd, select_only, selection_restore, 
                          selection_snapshot, take, take_bool, take_float, take_int)
@@ -95,6 +96,9 @@ PRINCIPLED_ALIASES = {
 SET_MATERIAL_PROPERTY_PARAMS = {"material", "name", "rename", "viewportColor", "viewportMetallic",
                                 "viewportRoughness", "subsurfaceMethod", "weathering",
                                 "baseColorFromAttribute", "preset"} | set(PRINCIPLED_ALIASES)
+
+CREATE_MATERIAL_PARAMS = {"name", "reuse", "skipLinkedInputs", "copyFrom", "baseColorFromAttribute", "surfacePreset",
+                          "bark"} | set(PRINCIPLED_ALIASES)
 
 # LOOK-DEV PRESETS (2026-12-02, spec "Extend bl_set_material_properties: a cloth look-dev default"): values for an
 # untextured material, each written through PRINCIPLED_ALIASES like an explicit key, which wins over the preset.
@@ -690,9 +694,12 @@ def op_create_material(params):
 
     baseColorFromAttribute (2026-11-26): Base Color from a color attribute by name, through one Attribute node - see
     set_material_properties, whose rules it shares.
+
+    EVERY PRINCIPLED INPUT set_material_properties takes is taken here too (found 2026-12-08: five lens materials were ten
+    calls): specular, ior, alpha, emissive, emissiveStrength, transmission, sheen, clearcoat, coatRoughness, coatIor,
+    coatTint, anisotropic and the subsurface ones, by the same names, resolved and checked the same way.
     """
-    reject_unknown(params, ("name", "reuse", "baseColor", "metallic", "roughness",
-                            "skipLinkedInputs", "copyFrom", "baseColorFromAttribute", "surfacePreset", "bark"), "create_material")
+    reject_unknown(params, CREATE_MATERIAL_PARAMS, "create_material")
     name = take(params, "name", required=True, kind=str)
     attr_plan = _attr_plan(params, "NOTHING was changed.")
     reuse = take_bool(params, "reuse", default=False)
@@ -701,7 +708,8 @@ def op_create_material(params):
     if surface is not None:
         if surface not in _SURFACE_PRESETS:
             raise MifOpError("surfacePreset must be one of %s. NOTHING was changed." % ", ".join(_SURFACE_PRESETS))
-        if reuse or any(params.get(k) is not None for k in ("copyFrom", "baseColorFromAttribute", "roughness", "metallic")):
+        if reuse or any(params.get(k) is not None for k in ["copyFrom", "baseColorFromAttribute"]
+                        + [k for k in PRINCIPLED_ALIASES if k != "baseColor"]):
             raise MifOpError("surfacePreset builds a new material with optional baseColor only. NOTHING was changed.")
     # COPY A MATERIAL (2026-10-04): the node tree duplicated under a new name - one material per row of a hair atlas,
     # each picking its row by its Mapping offset. Blender names the copy; the name it gave comes back.
@@ -715,8 +723,7 @@ def op_create_material(params):
         if source is None:
             raise MifOpError("no material named %r to copy. NOTHING was changed." % copy_name)
     skip_linked = take_bool(params, "skipLinkedInputs", default=False)
-    inline = {p: params[p] for p in ("baseColor", "metallic", "roughness")
-              if p in params and params[p] is not None}
+    inline = {p: params[p] for p in PRINCIPLED_ALIASES if params.get(p) is not None}
 
     existing = bpy.data.materials.get(name)
     mat = None
@@ -1317,6 +1324,9 @@ def _wear_size_defaults(mat, plan):
     if lsize > 1e-6:
         plan["partScale"] = round(min(max(4.0 / lsize, 0.25), 100.0), 6)     # what the chips' colour variation reads
         plan["localPerWorld"] = lsize / size if size > 1e-6 else 1.0         # a chip's reach in the noise's own units
+    if plan.get("rust") is not None and plan.get("partScale"):
+        resolved["rust.spotSize"] = {"value": round(size / (4.0 * _RUST_SPOTS * plan["rust"]["scale"]), 6),
+                                     "from": "1/%g of the object's size %.3g m, over rust.scale" % (4.0 * _RUST_SPOTS, size)}
     if "scale" in given:
         resolved["scale"] = {"value": plan["scale"], "from": "given"}
     elif lsize > 1e-6:
@@ -1515,6 +1525,28 @@ def _wear_chips(tree, frame, edge_p, tc, plan, at):
     return wear, rim
 
 
+_RUST_SPOTS = 5.0              # noise cells a unit of the part's own scale, whose longest side is 4 units
+
+
+def _rust_from(amount):
+    """Where the rust begins on its summed noise (0 to about 1.5, half of it near 0.7): 0.2 leaves spots on a few percent
+    of the surface, 0.5 on over a third, 1 on nearly all of it."""
+    rows = ((0.0, 1.25), (0.2, 0.96), (0.5, 0.73), (1.0, 0.1))
+    for (a0, t0), (a1, t1) in zip(rows, rows[1:]):
+        if amount <= a1:
+            return t0 + (t1 - t0) * (amount - a0) / (a1 - a0)
+    return rows[-1][1]
+
+
+def _grime_from(amount):
+    """Where the grime's ramp starts on its patchy cavity, which reaches 1.35 in a deep corner. 0.8 x (1 - amount) from
+    0.2 up, as it always was; below 0.2 it rises to 1.35, so the grime goes to nothing as the amount does (2026-12-25:
+    0.03 used to darken 22 percent of a prop's covered texels, because 0.78 is well inside that range)."""
+    if amount >= 0.2:
+        return 0.8 * (1.0 - amount)
+    return 1.35 - (1.35 - 0.64) * amount / 0.2
+
+
 def _wear_top(layer):
     """A layer mask's top value: 0 at amount 0, so the layer paints nothing, else 1.
 
@@ -1522,8 +1554,8 @@ def _wear_top(layer):
     because each mask's Map Range starts at 1 - amount (x 0.8 for grime) while what feeds it - a cavity times
     (noise + 0.35), an edge times (noise + 0.1) - can pass that. Only grime false removed it, and the reply echoed amount
     0.0 as if it were off. Holding the mask at 0 keeps the chain's node names (a re-tune updates it in place) and bakes
-    the same as the layer off. Edge wear, rust and scratches share the threshold, so they share the rule. What an amount
-    just above 0 paints is spec L11120's question (a ramp to nothing), left as it is here."""
+    the same as the layer off. Edge wear, rust and scratches share the threshold, so they share the rule. An amount just
+    above 0 paints next to nothing: _grime_from for grime, the rust's own threshold for rust."""
     return 0.0 if layer["amount"] <= 0.0 else 1.0
 
 
@@ -2145,35 +2177,58 @@ def _weathering_build(mat, bsdf, plan, originals, frame):
         occ = _wear_maprange(tree, frame, "Cavity", (x + 400, base_y - 1700), occl, 0.01, 0.12)
         mod = _wear_math(tree, frame, "GrimeBreak", (x + 800, base_y - 1600), "ADD", n_grime, 0.35)
         t = _wear_math(tree, frame, "GrimePatchy", (x + 1000, base_y - 1600), "MULTIPLY", occ, mod)
-        thr = 1.0 - grime_p["amount"]
-        grime = _wear_maprange(tree, frame, "Grime", (x + 1200, base_y - 1600), t, thr * 0.8, thr * 0.8 + 0.35,
+        lo = _grime_from(grime_p["amount"])
+        grime = _wear_maprange(tree, frame, "Grime", (x + 1200, base_y - 1600), t, lo, lo + 0.35,
                                out_hi=_wear_top(grime_p))
-    # ---- rust: patches of its own noise, fed by the grime (cavities rust first), with streaks running down the object's
-    # z - a noise stretched along z - added under the threshold
+    # ---- rust: small spots with broken edges, gathered in some places and not in others, more of them in the grime's
+    # cavities, with thin streaks running down the object's z added under the threshold.
+    # SIZED TO THE PART (2026-12-25): rust read one noise at `scale`, so amount 0.2 on a 0.6 m bin at scale 6 was flat
+    # patches 14 cm wide. The spots now read the part's own size (4 / its longest side, times rust.scale) whatever `scale`
+    # says, and the amount moves the threshold over a sum whose top is only spots, so a low amount is few and small.
     rust_p = plan.get("rust")
     rust = None
     if rust_p is not None:
         y = base_y - 2950
-        nz = _wear_new(tree, frame, "ShaderNodeTexNoise", "RustNoise", (x - 200, y))
-        tree.links.new(mp.outputs["Vector"], nz.inputs["Vector"])
-        nz.inputs["Scale"].default_value = 1.2 * rust_p["scale"]
-        nz.inputs["Detail"].default_value = 6.0
-        rn = _wear_maprange(tree, frame, "RustNoiseC", (x, y), nz.outputs["Fac"], 0.32, 0.68)
+        rm = _wear_new(tree, frame, "ShaderNodeMapping", "RustMapping", (x - 600, y))
+        tree.links.new(tc.outputs["Object"], rm.inputs["Vector"])
+        rm.inputs["Scale"].default_value = ((plan.get("partScale") or plan["scale"]) * rust_p["scale"],) * 3
+        rm.inputs["Location"].default_value = (seed * 13.37, seed * 7.31, seed * 3.11)
+
+        def rust_noise(name, dy, scale, detail, rough, vec, lo, hi):
+            nz = _wear_new(tree, frame, "ShaderNodeTexNoise", name, (x - 200, y + dy))
+            tree.links.new(vec, nz.inputs["Vector"])
+            nz.inputs["Scale"].default_value = scale
+            nz.inputs["Detail"].default_value = detail
+            if "Roughness" in nz.inputs:
+                nz.inputs["Roughness"].default_value = rough
+            return _wear_maprange(tree, frame, name + "C", (x, y + dy), nz.outputs["Fac"], lo, hi)
+        spots = rust_noise("RustNoise", 0, _RUST_SPOTS, 10.0, 0.68, rm.outputs["Vector"], 0.3, 0.7)
+        place = rust_noise("RustPlace", 220, 0.9, 2.0, 0.5, rm.outputs["Vector"], 0.35, 0.65)
+        t = _wear_math(tree, frame, "RustGather", (x + 200, y), "ADD", spots,
+                       _wear_math(tree, frame, "RustPlaceBy", (x + 100, y + 220), "MULTIPLY", place, 0.35))
         if grime is not None:
-            fed = _wear_math(tree, frame, "RustGrimeFed", (x + 200, y + 80), "MULTIPLY", grime, 0.8)
-            rn = _wear_math(tree, frame, "RustSeed", (x + 400, y), "MAXIMUM", rn, fed)
+            t = _wear_math(tree, frame, "RustSeed", (x + 400, y), "ADD", t,
+                           _wear_math(tree, frame, "RustGrimeFed", (x + 300, y + 80), "MULTIPLY", grime, 0.15))
         st = _wear_new(tree, frame, "ShaderNodeVectorMath", "RustStretch", (x - 400, y - 220), operation="MULTIPLY")
-        tree.links.new(mp.outputs["Vector"], st.inputs[0])
-        st.inputs[1].default_value = (1.0, 1.0, 0.08)
-        sn = _wear_new(tree, frame, "ShaderNodeTexNoise", "RustStreakNoise", (x - 200, y - 220))
-        tree.links.new(st.outputs["Vector"], sn.inputs["Vector"])
-        sn.inputs["Scale"].default_value = 3.0 * rust_p["scale"]
-        sn.inputs["Detail"].default_value = 2.0
-        sk = _wear_maprange(tree, frame, "RustStreakC", (x, y - 220), sn.outputs["Fac"], 0.4, 0.7)
+        tree.links.new(rm.outputs["Vector"], st.inputs[0])
+        st.inputs[1].default_value = (1.0, 1.0, 0.06)
+        sk = rust_noise("RustStreakNoise", -220, 1.6 * _RUST_SPOTS, 3.0, 0.5, st.outputs["Vector"], 0.5, 0.72)
         sk = _wear_math(tree, frame, "RustStreaks", (x + 200, y - 220), "MULTIPLY", sk, 0.5 * rust_p["streaks"])
-        t = _wear_math(tree, frame, "RustSum", (x + 600, y), "ADD", rn, sk)
-        thr = 1.0 - rust_p["amount"]
-        rust = _wear_maprange(tree, frame, "Rust", (x + 1200, y), t, thr, thr + 0.15, out_hi=_wear_top(rust_p))
+        lo = _rust_from(rust_p["amount"])
+        core = _wear_math(tree, frame, "RustSum", (x + 600, y), "ADD", t,
+                          _wear_math(tree, frame, "RustStreakCore", (x + 400, y - 120), "MULTIPLY", sk, 0.35))
+        rust = _wear_maprange(tree, frame, "Rust", (x + 1200, y), core, lo, lo + 0.08, out_hi=_wear_top(rust_p))
+        # WHAT RUNS OFF IT: a thin stain round each spot and down the streaks, color only - the paint under it is whole, so
+        # the metallic and roughness stay the paint's there. A spot with no stain reads as pasted on.
+        run = _wear_math(tree, frame, "RustRun", (x + 600, y - 260), "ADD", t, sk)
+        stain = _wear_maprange(tree, frame, "RustStain", (x + 1200, y - 260), run, lo - 0.14, lo + 0.1,
+                               out_hi=0.55 * _wear_top(rust_p))
+        rust_tint = _wear_math(tree, frame, "RustTint", (x + 1400, y - 120), "MAXIMUM", rust, stain)
+        # dark crust to bright powder inside every spot, round the color given
+        grain = rust_noise("RustGrain", 440, 3.2 * _RUST_SPOTS, 6.0, 0.7, rm.outputs["Vector"], 0.3, 0.7)
+        c = rust_p["color"]
+        rust_col = _wear_mix(tree, frame, "RustColor", (x + 1400, y + 220), "RGBA", [v * 0.45 for v in c[:3]] + [1.0],
+                             [min(1.0, v * 1.55) for v in c[:3]] + [1.0], grain)
     # ---- scratches: thin lines (a Voronoi's distance to its cell edges) in patches, stretched along an axis
     scr_p = plan.get("scratches")
     scratch = None
@@ -2269,7 +2324,7 @@ def _weathering_build(mat, bsdf, plan, originals, frame):
 
     def finish_col(col):
         if rust is not None:
-            col = _wear_mix(tree, frame, "RustMix", (x + 1750, base_y + 240), "RGBA", col, rust_p["color"], rust)
+            col = _wear_mix(tree, frame, "RustMix", (x + 1750, base_y + 240), "RGBA", col, rust_col, rust_tint)
         if grime is not None:
             col = _wear_mix(tree, frame, "GrimeMix", (x + 1850, base_y), "RGBA", col, grime_p["color"], grime)
         if dirt is not None:
@@ -2466,8 +2521,10 @@ def op_set_material_properties(params):
     top (layersOnTopKept), a layer turned off removed; weathering false removes it and restores each input. Cycles renders it (Bevel and Pointiness are Cycles nodes); bake_texture_set BASE_COLOR, ROUGHNESS, METALLIC,
     NORMAL carries it to Unreal.
 
-    RUST AND SCRATCHES (2026-11-25), each off unless given: rust {amount 0.4, scale 1 (x the chain's), streaks 0.5 (down
-    the object's z), color, roughness 0.85, bump 0.3} - its own noise, fed by the grime, metallic 0 under it; scratches
+    RUST AND SCRATCHES (2026-11-25), each off unless given: rust {amount 0.4, scale 1 (x the part's
+    own size, whatever the chain's scale is: 2 makes the spots half as wide), streaks 0.5 (down the object's z), color,
+    roughness 0.85, bump 0.3} - spots with broken edges gathered in some places, more in the grime, a stain round them;
+    0.2 is spots on a few percent of the surface, 0.5 over a third, 1 nearly all; metallic 0 under it; scratches
     {amount 0.5, density 1, length 4, direction any | x | y | z, color, roughness, metallic, bump 0.2} - Voronoi edge
     lines in patches, bare metal where metallic is given (metallic = max(wear, scratch) x (1 - rust)).
     DIRT FROM THE GROUND UP (1.5.6), off unless given: dirt {amount 0.6, height 0.4 m, falloff 0.25 m, color, roughness
@@ -3660,6 +3717,56 @@ def bake_visibility_problems(obj, role, scene=None, selects=True):
     return probs
 
 
+_BAKE_BACKEND_WORKS = set()     # backends that have baked something other than black in this process
+
+
+def _bake_all_black(image, own=None):
+    """Whether every texel (of `own`, when given) reads 0 in R, G and B."""
+    px = _read_px(image)[..., :3]
+    if own is not None:
+        px = px[own]
+    return bool(px.size) and float(px.max()) <= 0.0
+
+
+def _bake_on_device(scene, kwargs, image, own=None):
+    """bpy.ops.object.bake, and what it really ran on: {askedFor, bakedOn, backend, devices, seconds, fellBack, note}.
+
+    A GPU KERNEL THAT FAILS TO LOAD IS SILENT IN A BAKE (measured 2026-12-23, Blender 5.2.1 with NVIDIA driver 560.94):
+    OptiX could not compile Cycles' kernels, a render raised "Failed to load OptiX kernel", and the bake operator answered
+    FINISHED over an image cleared to black, so bake_texture answered ok with a black map; CUDA on the same card baked it
+    right. A GPU bake that comes back all black is therefore baked again on the CPU: colour there means the GPU's kernel
+    failed and the CPU's map is kept and said; black there too means the map IS black. Asked only until the
+    backend has baked something once in this process: a black metallic map does not cost a second bake every time."""
+    from .ops_render import cycles_device_state               # noqa: PLC0415
+    state = cycles_device_state(scene)
+    asked = state["sceneDevice"] or "CPU"
+    out = {"askedFor": asked, "bakedOn": state["rendersOn"], "backend": state["backend"],
+           "devices": state["enabledDevices"] if state["rendersOn"] == "GPU" else [], "fellBack": False}
+    if asked == "GPU" and state["rendersOn"] != "GPU":
+        out["fellBack"], out["note"] = True, ("device GPU was asked for and no GPU is enabled in this Blender's Cycles "
+                                              "preferences, so it baked on the CPU: set_render_settings {computeBackend} "
+                                              "enables one for the session")
+    t0 = time.perf_counter()
+    bpy.ops.object.bake(**kwargs)
+    unproven = state["rendersOn"] == "GPU" and image is not None and state["backend"] not in _BAKE_BACKEND_WORKS
+    if unproven and not _bake_all_black(image, own):
+        _BAKE_BACKEND_WORKS.add(state["backend"])
+    elif unproven:
+        scene.cycles.device = "CPU"
+        try:
+            bpy.ops.object.bake(**kwargs)
+        finally:
+            scene.cycles.device = asked
+        if not _bake_all_black(image, own):
+            out.update(bakedOn="CPU", backend="CPU", devices=[], fellBack=True, failedBackend=state["backend"],
+                       note="%s baked every texel black and the CPU did not: that backend's kernel does not run here (a "
+                            "driver and Blender mismatch), so this is the CPU's map. Another backend may work: "
+                            "set_render_settings {computeBackend: %s}"
+                            % (state["backend"], "CUDA" if state["backend"] == "OPTIX" else "NONE"))
+    out["seconds"] = round(time.perf_counter() - t0, 3)
+    return out
+
+
 def op_bake_texture(params):
     """Bake AO / normal / base color and the rest into an image, and prove the image actually moved. For an albedo map
     bake BASE_COLOR: DIFFUSE is the lit diffuse color pass, black on a metal and darker than the base color on the rest.
@@ -3686,6 +3793,15 @@ def op_bake_texture(params):
     coverage (2026-12-02): BLENDER (default) keeps the texels the build writes - 5.3.0 writes one ring past each
     island's low u and v sides, evaluated off the face, and grows the margin from it; TEXEL_CENTRE keeps only the
     texels whose centre a UV triangle holds and grows the margin from them (bake_dilate_margin's EXTEND rule). Reply
+    colorTransfer NEAREST_SURFACE (a BASE_COLOR map from source; default RAYS): no ray is cast - each texel takes the base
+    color of the point of the sources' surfaces nearest to it, so of two layers millimetres apart the one the low follows is
+    read, never its neighbour. The sources' base color must be a value, an image through a UV map, or a color attribute. The
+    reply's colorTransfer {texels, perSource, distance {mean, p99, max}} says how far the surfaces were.
+    colorCleanup {palette [[r, g, b], ...] (as the image stores them) or clusters n, minIslandFaces, mergeClasses [[from, to]],
+    borders SMOOTH | KEEP}: tidies a map of a few flat colors after the bake. Each texel goes to its nearest palette color,
+    each face to its texels' majority; runs of fewer than minIslandFaces faces join the class they border most; SMOOTH draws
+    the borders anew, interpolated between the faces' corners, KEEP leaves them. A texel that keeps its class keeps its own
+    shade. The reply's colorCleanup has texelsChanged, islandsMerged and the texels of every class before and after.
     coverage {mode, texelsInside, texelsOutsideReplaced, adjacentTexelsReplaced (one texel from an island: at margin 0
     the build's ring alone), marginPasses, marginRule}. Measured at a seam (the comment at the parse): on 5.3 it halves
     the level-1 mip error at an island's border; on 3.6-5.2 Blender's own ADJACENT_FACES margin is better, keep BLENDER.
@@ -3703,7 +3819,9 @@ def op_bake_texture(params):
                             # and what a lit high-to-low bake's light rays may hit
                             "litAgainst",
                             # 1.5 (2026-12-02): which texels an island owns - Blender's, or texel centres only
-                            "coverage"),
+                            "coverage",
+                            # 1.6: a color map read at the source's nearest surface point, and its few classes cleaned
+                            "colorTransfer", "colorCleanup"),
                    "bake_texture")
     # PER PIECE (2026-10-06): pieces [{object, source, cage}] bakes each low part from its OWN high part into the one
     # image - each pass selects only that pair, so a ray from one part cannot land on a neighbour's high. explode
@@ -3932,6 +4050,23 @@ def op_bake_texture(params):
                          "centre a UV triangle holds, the margin grown from them), got %r. %s"
                          % (params.get("coverage"), tail))
     texel_centre = coverage != "BLENDER"
+    transfer = str(take(params, "colorTransfer", default="RAYS", kind=str)).upper()
+    cleanup = colorbake.parse_cleanup(params.get("colorCleanup"), tail)
+    if transfer not in colorbake.COLOR_TRANSFERS:
+        raise MifOpError("colorTransfer is RAYS (default) or NEAREST_SURFACE, got %r. %s" % (params.get("colorTransfer"), tail))
+    for key, on, kinds in (("colorTransfer", transfer != "RAYS", ("BASE_COLOR",)),
+                           ("colorCleanup", cleanup is not None, ("BASE_COLOR", "DIFFUSE", "VERTEX_COLOR", "MATERIAL_ID"))):
+        if on and (bake_type not in kinds or target == "COLOR_ATTRIBUTE"):
+            raise MifOpError("%s belongs to a %s bake into an image; this is %s%s. %s"
+                             % (key, " / ".join(kinds), bake_type, " into a color attribute" if target != "IMAGE" else "", tail))
+    nearest_how = None
+    if transfer == "NEAREST_SURFACE":
+        rays = [k_ for k_, v_ in (("extrusion", extrusion), ("maxRayDistance", max_ray), ("cage", cage_name)) if v_ is not None]
+        if rays:
+            raise MifOpError("%s shape%s a bake's rays, and colorTransfer NEAREST_SURFACE casts none. %s"
+                             % (" and ".join(rays), "s" if len(rays) == 1 else "", tail))
+        colorbake.check_sources(plan, tail)
+        nearest_how = colorbake.capture(plan, tail)          # before the bake swaps the sources' materials
     coverage_out = None
     if texel_centre and target == "COLOR_ATTRIBUTE":
         raise MifOpError("coverage chooses an image's texels, and target COLOR_ATTRIBUTE writes the mesh. %s" % tail)
@@ -4209,6 +4344,7 @@ def op_bake_texture(params):
     emit_ctx = {"made": [], "idColors": {}}
     color_attr_restore, color_attrs = [], []
     moved, piece_rows = [], []
+    device_out = None
     baked = {o for low, srcs, pcage in plan for o in [low] + srcs + ([pcage] if pcage is not None else [])}
     kept = baked | set(include)
     one_object = not pieces and not sources
@@ -4341,6 +4477,7 @@ def op_bake_texture(params):
         isolate = bool(pieces) and not (bake_type == "AO" and ao_against == "SCENE")
         pair_objs = [{o for o in [low_] + srcs_ + ([c_] if c_ is not None else [])} for low_, srcs_, c_ in plan]
         t_all = time.perf_counter()
+        nearest_rows, cleanup_out = [], None
         for i, (low, srcs, pcage) in enumerate(plan):
             # SELECTION IS PART OF THE CONTRACT: bake reads the selected objects and writes into the
             # ACTIVE one. Leaving a stray selection from earlier work is one of the ways this produces
@@ -4393,11 +4530,25 @@ def op_bake_texture(params):
                 _write_px(image, cur)
             t0 = time.perf_counter()
             try:
-                bpy.ops.object.bake(**kwargs)
+                own_px = probes[i] if masks is not None else None
+                if nearest_how is not None:
+                    nearest_rows.append(dict(colorbake.write_nearest(
+                        image, low, srcs, nearest_how[i], low.data.uv_layers.active.name, margin, _read_px, _write_px),
+                        object=low.name))
+                    dev = {"askedFor": None, "bakedOn": "CPU", "backend": "numpy", "devices": [], "fellBack": False,
+                           "note": "no ray was cast: each texel took the nearest surface point's color",
+                           "seconds": round(time.perf_counter() - t0, 3)}
+                else:
+                    dev = _bake_on_device(scene, kwargs, None if target == "COLOR_ATTRIBUTE" else image, own_px)
             finally:
                 for o in iso:
                     o.hide_render = False
             secs = time.perf_counter() - t0
+            if device_out is None or (dev["fellBack"] and not device_out["fellBack"]):
+                dev["seconds"] = round(dev["seconds"] + (device_out["seconds"] if device_out else 0), 3)
+                device_out = dev
+            else:
+                device_out["seconds"] = round(device_out["seconds"] + dev["seconds"], 3)
             if masks is not None:
                 got = _read_px(image)
                 wrote = probes[i] & ~_is_sentinel(got)
@@ -4450,6 +4601,9 @@ def op_bake_texture(params):
                                 "marginRule": "EXTEND - each pass the mean of the reached 8-neighbours "
                                               "(bake_dilate_margin's)"}
             _write_px(image, fin)
+        if cleanup is not None:
+            cleanup_out = colorbake.clean_regions(image, [low_ for low_, _s, _c in plan], obj.data.uv_layers.active.name, cleanup, margin,
+                                                  _read_px, _write_px)
         after = _pixel_signature(image)
     except Exception as exc:
         for mat, node in added_nodes:
@@ -4528,7 +4682,7 @@ def op_bake_texture(params):
                              "nothing was written.")
         return {"object": obj.name, "bakeType": bake_type, "target": "COLOR_ATTRIBUTE", "attributes": rows_ca,
                 "samples": samples, "sources": [o.name for o in sources] or None,
-                "idColors": emit_ctx["idColors"] or None, "warnings": ca_warnings or None}
+                "idColors": emit_ctx["idColors"] or None, "warnings": ca_warnings or None, "device": device_out}
 
     # THE POSTCONDITION. bake returns {'FINISHED'} with no active image-texture node and writes
     # nothing whatsoever - measured, not feared. So the image is asked whether it moved.
@@ -4633,6 +4787,8 @@ def op_bake_texture(params):
                 warnings.append("the bake's image node could not be removed from material '%s' (%s) - delete it by "
                                 "hand" % (mat.name, exc))
 
+    if device_out and device_out.get("failedBackend"):
+        warnings.append(device_out["note"])
     result = {
         "object": obj.name,
         "bakeType": "NORMAL" if bake_type == "_NORMAL_WORLD" else bake_type,
@@ -4648,6 +4804,7 @@ def op_bake_texture(params):
         "width": width,
         "height": height,
         "samples": samples,
+        "device": device_out,
         "margin": margin,
         # The occluder distance the AO bake used (the world's, or aoDistance); null for other bakes.
         "aoDistance": ao_used,
@@ -4666,6 +4823,8 @@ def op_bake_texture(params):
         "sources": [o.name for o in sources] or None,
         "extrusion": (extrusion if extrusion is not None else (0.01 if cage is None else None)) if sources else None,
         "maxRayDistance": max_ray, "cage": cage.name if cage is not None else None,
+        "colorTransfer": (nearest_rows if len(nearest_rows) > 1 else nearest_rows[0]) if nearest_rows else None,
+        "colorCleanup": cleanup_out,
         "greenChannel": (green or "OPENGL") if bake_type == "NORMAL" and normal_space == "TANGENT" else None,
         "blobFix": dict(zip(("maxTiltDeg", "minBlobPx"), blob_rule), **blob_stats) if blob_rule else None,
         "pieces": piece_rows or None, "explode": explode,
@@ -5101,7 +5260,8 @@ def op_set_material_texture(params):
                                 name, then identifier; Fac and Factor are one socket (renamed at 5.x).
       link (bool)               false leaves the Image Texture node FREE - wired to nothing.
       nodeName (str)            name the Image Texture node; an Image Texture node already called
-                                that is REUSED and only its image swapped (its links stay).
+                                that is REUSED and only its image swapped (its links stay); with neither
+                                file nor image it keeps the image it holds.
       fromSocket (str)          Color (default) or Alpha. 'alpha' as the input takes Alpha.
       invert (bool)             an Invert node between the image and the destination.
       file / filepath (str)     the image on disk. Excludes `image`.
@@ -5112,7 +5272,9 @@ def op_set_material_texture(params):
                                 reused node keeps the image's own unless one is given. An image that
                                 already feeds a colour input (in any material) keeps its colour space
                                 when wired to a value input such as alpha - colorSpaceNote says so.
-      uvMap (str)              drive the texture from a named UV layer instead of the active one.
+      uvMap (str)              drive the texture from a named UV layer instead of the active one. With nodeName of a
+                                node already there, its coordinates are re-wired: the UV Map node goes in before any
+                                Mapping node, what fed it is removed when it drives nothing else (uvMapInto says where)
       scale / offset            a number or [u, v], through a Mapping node
       rotation (float | [x, y, z])  DEGREES: a number turns about Z, [x, y, z] about each axis as the Mapping
                                 node does - add_procedural_texture's reading (_rotation_degrees). mappingRotation
@@ -5155,6 +5317,13 @@ def op_set_material_texture(params):
         raise MifOpError("link takes true or false, got %r. NOTHING was changed." % (link_flag,))
     invert = take_bool(params, "invert", default=False)
 
+    if path is None and image_name is None and node_name and (which is not None or to_node_name is not None):
+        # nodeName ALONE KEEPS THE NODE'S OWN IMAGE (2026-12-23): changing one number of an existing displacement asked
+        # for the image to be named again.
+        _held = bpy.data.materials.get(str(mat_name))
+        _held = _held.node_tree.nodes.get(str(node_name)) if _held is not None and _held.node_tree is not None else None
+        if _held is not None and _held.type == "TEX_IMAGE" and _held.image is not None:
+            image_name = _held.image.name
     if (path is None) == (image_name is None):
         raise MifOpError("pass `file` (a path on disk) OR `image` (a datablock already in this "
                          "file), not both and not neither. NOTHING was changed.")
@@ -5221,11 +5390,17 @@ def op_set_material_texture(params):
             raise MifOpError("%s describe(s) a connection, and this call makes none. NOTHING was changed."
                              % ", ".join(stray))
     if reuse is not None:
-        stray = [k for k in ("uvMap", "scale", "offset", "rotation") if params.get(k) is not None]
+        stray = [k for k in ("scale", "offset", "rotation") if params.get(k) is not None]
         if stray:
             raise MifOpError("%s build(s) coordinates for a NEW Image Texture node, and nodeName '%s' reuses one "
                              "already wired. Drop them, or name a new node. NOTHING was changed."
                              % (", ".join(stray), reuse.name))
+        if params.get("uvMap"):
+            uv_into, uv_shared = _uv_entry(reuse)
+            if uv_shared is not None:
+                raise MifOpError("nodeName '%s' reads its coordinates through '%s', which also feeds %s, so a uvMap here "
+                                 "would move that too. Name a new node, or re-wire it with link_group_nodes. NOTHING was "
+                                 "changed." % (reuse.name, uv_shared[0], ", ".join(uv_shared[1])))
 
     out_name = "Alpha" if which == "alpha" else "Color"
     if from_socket is not None:
@@ -5356,6 +5531,7 @@ def op_set_material_texture(params):
     _removed_links = []
     swapped_from = None
     swapped_from_file = None
+    uv_replaced = None
     cs_before = img.colorspace_settings.name
     try:
         if reuse is not None:
@@ -5448,8 +5624,15 @@ def op_set_material_texture(params):
             uv_node = tree.nodes.new("ShaderNodeUVMap")
             _made_nodes.append(uv_node)
             uv_node.uv_map = str(uv_map)
-            uv_node.location = (tex.location[0] - 300, tex.location[1])
-            tree.links.new(uv_node.outputs["UV"], tex.inputs["Vector"])
+            # A REUSED NODE KEEPS ITS TILING (found 2026-12-06: swapping an image and confirming its UV layer needed a new
+            # node, and the old chain cleaned up by hand): the UV Map node goes in where the coordinates enter the chain
+            into = uv_into if reuse is not None else tex.inputs["Vector"]
+            uv_node.location = (into.node.location[0] - 300, into.node.location[1])
+            for lk in list(into.links):
+                uv_replaced = lk.from_node.name
+                _removed_links.append((lk.from_socket, lk.to_socket))
+                tree.links.remove(lk)
+            tree.links.new(uv_node.outputs["UV"], into)
 
         # ---- TILING, WHICH THIS OP COULD NOT DO -------------------------------------------------
         # WHY IT MATTERS, from a real one: a floor material built through this op takes the mesh's
@@ -5566,6 +5749,8 @@ def op_set_material_texture(params):
         replaced_removed = (_remove_orphaned_chain(tree, replaced, keep=[tex] + _made_nodes
                                                    + ([disp_kept] if disp_kept is not None else []))
                             if replaced and replaced != tex.name else [])
+        if uv_replaced:
+            replaced_removed = replaced_removed + _remove_orphaned_chain(tree, uv_replaced, keep=[tex] + _made_nodes)
         return {
             "ok": True,
             "material": mat.name,
@@ -5616,6 +5801,8 @@ def op_set_material_texture(params):
             "normalConvention": convention,
             "normalConventionRoute": convention_route,
             "uvMapNode": getattr(uv_node, "name", None),
+            "uvMap": uv_node.uv_map if uv_map else None,
+            "uvMapInto": "%s.%s" % (into.node.name, into.name) if uv_map else None,
             "uvMapNote": _uv_map_note(mat, uv_map),
             # THE MAPPING AS WRITTEN, read back off the node: the rotation in degrees, as add_procedural_texture reports it
             "mappingNode": getattr(mapping, "name", None),
@@ -5681,6 +5868,23 @@ def _image_colour_user(img):
                 if lk.to_socket.type == "RGBA":
                     return "%s: %s.%s" % (mat.name, lk.to_node.name, lk.to_socket.name)
     return None
+
+
+def _uv_entry(tex):
+    """(the socket a UV Map node belongs on, None) for an Image Texture node already in a tree: its Vector, or, past any
+    Mapping and Vector Math nodes in front of it, the Vector of the first of them, so tiling and offsets stay. (None, (node name,
+    [other users])) when one of those nodes also feeds something else."""
+    sock = tex.inputs["Vector"]
+    node = tex
+    while sock.is_linked:
+        up = sock.links[0].from_node
+        if up.bl_idname not in ("ShaderNodeMapping", "NodeReroute", "ShaderNodeVectorMath"):
+            break
+        others = sorted({l.to_node.name for o in up.outputs for l in o.links if l.to_node != node})
+        if others:
+            return None, (up.name, others)
+        node, sock = up, up.inputs[0]
+    return sock, None
 
 
 def _shared_colour_note(user, out_name, img):
@@ -7679,11 +7883,25 @@ def _pbr_tokens(stem):
     return out
 
 
+# THE SUFFIXES bake_texture_set WRITES (ops_gamebake._BTS_SUFFIX), read only as the name's LAST part and only when no
+# map word is in it (found 2026-12-08: a baked folder had every file skipped). "T_Body_M" is metallic; "M_Body_01" is not.
+_PBR_SUFFIXES = {"bc": "baseColor", "n": "normal", "r": "roughness", "m": "metallic", "e": "emissive",
+                 "a": "alpha", "h": "displacement", "orm": "orm"}
+_ORM_WORDS = ("orm", "occlusionroughnessmetallic")
+
+
 def _pbr_classify(stem):
-    """(kind or None, resolution token or None, udim tile or None, normal convention or None) from a file name."""
+    """(kind or None, resolution token or None, udim tile or None, normal convention or None) from a file name. kind is a
+    map of _PBR_KINDS, or orm: occlusion, roughness and metallic in one file's red, green and blue."""
     import re   # noqa: PLC0415
     toks = _pbr_tokens(stem)
-    kind = next((k for k, words in _PBR_WORDS if any(w in toks for w in words)), None)
+    if any(w in toks for w in _ORM_WORDS):
+        kind = "orm"
+    else:
+        kind = next((k for k, words in _PBR_WORDS if any(w in toks for w in words)), None)
+    if kind is None:
+        parts = [t for t in re.split(r"[^a-z0-9]+", stem.lower()) if t and not re.fullmatch(r"1[0-9]{3}|[0-9]{1,2}k", t)]
+        kind = _PBR_SUFFIXES.get(parts[-1]) if len(parts) > 1 else None
     res = next((t.upper() for t in toks if re.fullmatch(r"[0-9]{1,2}k", t)), None)
     tile = next((int(t) for t in re.split(r"[^0-9]+", stem) if t and len(t) == 4 and 1001 <= int(t) <= 2000), None)
     conv = None
@@ -7749,6 +7967,47 @@ def gltf_occlusion(mat, from_socket):
     return node.name
 
 
+def _pbr_wire_orm(mat, bsdf, g, kinds, ao_to, udim, base):
+    """One ORM file into the inputs `kinds` names: green to Roughness, blue to Metallic, red (occlusion) by ao_to as an AO
+    file goes, through one Separate Color. Returns {kind: row}, each row naming its channel."""
+    tree = mat.node_tree
+    path = g["files"][0]
+    r = op_set_material_texture({"material": mat.name, "file": path, "nodeName": "PBR orm", "link": False,
+                                 "colorspace": "Non-Color"})
+    tex, img = tree.nodes[r["imageNode"]], bpy.data.images[r["image"]]
+    if udim and g["tiles"]:
+        img.source = "TILED"
+    sep = tree.nodes.new("ShaderNodeSeparateColor")
+    sep.name = sep.label = "PBR orm split"
+    sep.location = (tex.location[0] + 300, tex.location[1])
+    tree.links.new(tex.outputs["Color"], sep.inputs[0])
+    rows = {}
+    for kind, channel, out in (("ao", "R", 0), ("roughness", "G", 1), ("metallic", "B", 2)):
+        if kind not in kinds:
+            continue
+        row = {"file": path, "image": img.name, "node": tex.name, "colorspace": img.colorspace_settings.name,
+               "source": img.source, "channel": channel, "splitNode": sep.name}
+        if kind != "ao":
+            sock = _resolve_input(bsdf, kind)
+            was = sock.links[0].from_node.name if sock.is_linked else None
+            tree.links.new(sep.outputs[out], sock)
+            if was:
+                _remove_orphaned_chain(tree, was, keep=[tex, sep])
+        elif ao_to == "gltf":
+            row.update(how="glTF Occlusion (the %s group)" % GLTF_OUTPUT_GROUP, aoTo="gltf",
+                       gltfNode=gltf_occlusion(mat, sep.outputs[out]))
+        elif ao_to == "none":
+            row.update(how="not wired (aoTo none)", aoTo="none")
+        elif base is not None:
+            mix = _pbr_mix_multiply(tree, tree.nodes[base["node"]].outputs["Color"], sep.outputs[out],
+                                    _resolve_input(bsdf, "baseColor"))
+            row.update(how="MULTIPLY into baseColor", mixNode=mix.name)
+        else:
+            row["how"] = "not wired - there is no base colour to multiply it into"
+        rows[kind] = row
+    return rows
+
+
 def op_import_pbr_texture_set(params):
     """A folder of PBR maps into one material in one call: each map found by its file name, wired where it belongs, in
     the colour space it needs.
@@ -7762,6 +8021,10 @@ def op_import_pbr_texture_set(params):
     the Material Output's Displacement (Cycles reads it as bump unless the material's displacement method says
     otherwise - the reply says which it is); ao is MULTIPLIED into the base colour by a Mix node, or left as a free node
     when there is no base colour; subsurface drives the Principled subsurface weight.
+
+    THE FILES bake_texture_set WRITES are read too (found 2026-12-08): _BC, _N, _R, _M, _AO, _E, _A and _H as the last part
+    of a name, and a packed _ORM through a Separate Color - its green to roughness, blue to metallic, red as the AO map -
+    for each of the three that has no file of its own.
 
     ONE FILE PER MAP. Several candidates for one map (a 4K and an 8K roughness; an OpenGL and a DirectX normal) choose by
     `resolution` (e.g. "4K"), then an OpenGL normal over a DirectX one (Blender reads OpenGL green), then name; every
@@ -7832,14 +8095,17 @@ def op_import_pbr_texture_set(params):
             g["tiles"].append(tile)
     for g in groups.values():
         found.setdefault(g["kind"], []).append(g)
-    if not found:
+    # AN ORM GIVES ROUGHNESS, METALLIC AND OCCLUSION where the folder has no file of their own; a file of its own wins
+    orm_groups = found.pop("orm", [])
+    from_orm = [k for k in ("roughness", "metallic", "ao") if k not in found] if orm_groups else []
+    if not found and not orm_groups:
         raise MifOpError("no PBR map recognised in '%s' - no image there carries a map word (%s). NOTHING was changed."
                          % (root, ", ".join(w for _k, ws in _PBR_WORDS for w in ws[:2])))
-    want = list(include) if include is not None else [k for k in _PBR_KINDS if k in found]
-    missing = [k for k in want if k not in found]
+    want = list(include) if include is not None else [k for k in _PBR_KINDS if k in found or k in from_orm]
+    missing = [k for k in want if k not in found and k not in from_orm]
     if missing:
         raise MifOpError("include asks for %s and no file in '%s' is one (found: %s). NOTHING was changed."
-                         % (", ".join(missing), root, ", ".join(sorted(found))))
+                         % (", ".join(missing), root, ", ".join(sorted(set(found) | set(from_orm)))))
     conv_rank = {"OpenGL": 0, None: 1, "DirectX": 2}
     chosen = {}
     for kind in sorted(found):
@@ -7857,6 +8123,16 @@ def op_import_pbr_texture_set(params):
             if kind == "normal" and g["conv"] == "DirectX" and ranked[0]["conv"] == "OpenGL":
                 why += " (OpenGL preferred - Blender reads a normal map's green as OpenGL does)"
             skipped.append({"file": g["files"][0], "reason": why})
+    from_orm = [k for k in from_orm if k in want]
+    if orm_groups:
+        orm_groups.sort(key=lambda g: (0 if (resolution and g["res"] == str(resolution).upper()) else 1,
+                                       0 if g["res"] is None else 1, os.path.basename(g["files"][0])))
+        for g in orm_groups[1 if from_orm else 0:]:
+            skipped.append({"file": g["files"][0], "reason":
+                            "another ORM file was chosen: %s" % os.path.basename(orm_groups[0]["files"][0]) if from_orm else
+                            "roughness, metallic and occlusion each have a file of their own, or were not included"})
+        if from_orm:
+            chosen["orm"] = orm_groups[0]
     udim_files = []
     for kind, g in chosen.items():
         if g["tiles"]:
@@ -7935,6 +8211,8 @@ def op_import_pbr_texture_set(params):
                 img.source = "TILED"
                 row.update({"source": img.source, "tiles": sorted(t.number for t in img.tiles)})
             wired[kind] = row
+        if "orm" in chosen:
+            wired.update(_pbr_wire_orm(mat, bsdf, chosen["orm"], from_orm, ao_to, udim, wired.get("baseColor")))
         if scale_uv is not None or offset_uv is not None:
             coord = tree.nodes.new("ShaderNodeTexCoord")
             mp = tree.nodes.new("ShaderNodeMapping")
@@ -7978,7 +8256,7 @@ def op_import_pbr_texture_set(params):
 # and its aging, and the names to put in bake_texture_set's source.
 # OPAQUE ON PURPOSE: a selected-to-active bake takes the first surface its ray meets, so a decal's shape is its
 # geometry, not an alpha - the parts that are not label are not there.
-_DECAL_PATTERNS = ("hazard", "barcode", "roundel", "stencil")
+_DECAL_PATTERNS = ("hazard", "barcode", "roundel", "stencil", "stamped")
 _DECAL_KEYS = {"name", "object", "location", "normal", "up", "size", "pattern", "text", "colors", "age", "underColor",
                "offset", "resolution", "seed", "stripes", "collection"}
 _DECAL_COLORS = {"hazard": ([0.9, 0.62, 0.02], [0.02, 0.02, 0.02]),
@@ -8170,7 +8448,8 @@ def _decal_material(name, pattern, colors, age, under, seed, aspect, stripes):
 
 def op_build_decal(params):
     """A floating high-poly decal for a bake - hazard stripes, a barcode label, a roundel or stencil text - placed on a
-    surface point at a small offset, with an aging amount; the cheapest way to get labels into a baked texture set.
+    surface point at a small offset, with an aging amount; the cheapest way to get labels into a baked texture set. Or a
+    pressed line in metal (pattern stamped): a sheet along a path, lifted by a cross-section.
 
     params:
       location [x, y, z]     where it goes (world); with object, snapped to the nearest point of that mesh's surface
@@ -8179,7 +8458,7 @@ def op_build_decal(params):
       normal, up [x, y, z]   which way it faces (default the surface's normal; required without object) and its up
                              (default world Z, world Y when the normal is near vertical)
       size [w, h] | w        metres (a number is square); stencil text is fitted inside it
-      pattern                hazard | barcode | roundel | stencil;  text (stencil, required)
+      pattern                hazard | barcode | roundel | stencil | stamped;  text (stencil, required)
       colors [[r,g,b], ...]  hazard: stripe, gap; barcode: label, ink; roundel: centre, middle ring, outer ring;
                              stencil: paint (linear 0-1)
       stripes (int)          hazard stripes across the width (default 6)
@@ -8188,12 +8467,31 @@ def op_build_decal(params):
       offset (m)             above the surface (default 0.001); the bake's extrusion must reach past it
       resolution (int)       grid cells across the short side (default 16) - dense enough to follow a curve
       name, seed, collection (default "MifDecals")
+    pattern stamped - a swage line, a bead, ribs pressed into sheet metal; takes these, object, normal, offset, resolution
+    (grid cells across one profile), name and collection:
+      path [[x, y, z], ...]  the line's middle, laid on object's surface; or
+      band [line, line]      the two lines the sheet lies between
+      profile                ROUND (default) | FLAT (a flat top with soft sides) | CREASE, with height (metres; negative
+                             presses in) and, for path, width; or [[distance, height], ...] in metres across the path from
+                             its left edge (with band, distance is 0-1 of the way across)
+      repeat (int)           that many profiles side by side - ribs
+      endFade (m | [a, b])   the height dies out over this at each end (default one profile's width, a quarter of the line at
+                             most); 0 cuts it off
+      keepOut [{at, radius, fade}]  no sheet within radius of a point (a lamp hole), the height dying out over fade before it
+      material               default the surface's own there
+    A pressed-in profile is lifted whole so a bake's rays meet it (lift); bakeExtrusion is the least the bake needs;
+    foldedFaces counts where a bend is too tight for the width.
     Answers bakeSources: the decal to add to bake_texture_set's source with the high poly - and it is never joined to
     the low, kept in its own collection.
     """
-    reject_unknown(params, _DECAL_KEYS, "build_decal")
+    reject_unknown(params, _DECAL_KEYS | stampsheet.KEYS, "build_decal")
     tail = "NOTHING was created."
     pattern = str(take(params, "pattern", required=True, kind=str)).lower()
+    if pattern == "stamped":
+        return stampsheet.build(params)
+    extra = [k for k in stampsheet.OWN_KEYS if params.get(k) is not None]
+    if extra:
+        raise MifOpError("%s: for pattern stamped only. %s" % (", ".join(extra), tail))
     if pattern not in _DECAL_PATTERNS:
         raise MifOpError("pattern is one of %s, got %r. %s" % (", ".join(_DECAL_PATTERNS), params.get("pattern"), tail))
     text = take(params, "text", kind=str)

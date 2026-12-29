@@ -65,7 +65,8 @@ def preview(blender_call, rbx_mesh_preview, obj, name=None, parent="Workspace.Mi
                                corner_normals=cn)
         out = {"ok": bool(res.get("ok")), "object": obj, "blender": {"vertices": data.get("vertexCount"),
                "polygons": data.get("faceCount"), "triangles": len(tris) // 3, "spanStuds": span, "uvs": cuv is not None},
-               "roblox": {k: res.get(k) for k in ("path", "faces", "vertices", "meshSize", "error")}, "axes": AXES}
+               "roblox": {k: res.get(k) for k in ("path", "faces", "vertices", "meshSize", "error")}, "axes": AXES,
+               "madeScratchFolder": res.get("madeScratchFolder", False)}
         if position is None and b.get("min") and b.get("max"):
             # The default place: Blender's bounding-box centre under the same map, so Blender's origin is Roblox's origin,
             # where an FBX of this object would stand with its pivot (the file origin, RB1156) at (0, 0, 0).

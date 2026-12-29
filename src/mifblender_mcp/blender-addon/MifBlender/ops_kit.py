@@ -42,8 +42,9 @@ import bpy
 from mathutils import Matrix, Vector
 from mathutils.bvhtree import BVHTree
 
-from . import drawcheck
+from . import drawcheck, normal_carry, stackorder
 from .game_ready_build import over_budget_note
+from .ops_common import own_layers
 from .ops_common import (remove_objects, MifOpError, check_output_path, refuse_outside_write_roots, file_before, finite_float, finite_floats, get_object, reject_unknown,
                          triangulate_ngons, open_collapsed_uvs_of,
                          replaced_fields, rnd, select_only, selection_restore, selection_snapshot, take, take_bool,
@@ -87,6 +88,7 @@ BUILD_KIT_PIECE_PARAMS = (
     "sillHeight", "openingOffset", "pivot", "bevel", "bevelSegments", "trim", "uvTileCm", "color", "material",
     "trimColor", "trimMaterial", "gridCm", "collision", "location", "rotation", "collection", "slatPitch",
     "hoodRadius", "hardware", "louver", "minThicknessCm", "corner", "glazing", "party", "roof", "pitch", "overhang",
+    "door", "openAngle", "transom",
 )
 VERTEX_RULE_PARAMS = (
     "object", "rule", "name", "channel", "range", "invert", "combine", "seed", "element", "distance", "rays",
@@ -94,7 +96,7 @@ VERTEX_RULE_PARAMS = (
     "fromMaterial",
 )
 _DIRT_KEYS = {"blurStrength", "blurIterations", "cleanAngle", "dirtAngle", "dirtOnly", "normalize"}
-LOD_CHAIN_PARAMS = ("object", "ratios", "file", "overwrite")
+LOD_CHAIN_PARAMS = ("object", "ratios", "file", "overwrite", "minSides")
 
 _KIT_NOTES = {
     "size": "sides are counted in modules: length and height (a wall), length and width (a floor), height (a pillar); "
@@ -390,8 +392,14 @@ def _shutter_parts(spec):
     return parts, hulls
 
 
+# A GLAZED LEAF'S STILES AND RAILS (2026-12-25), cm: wide enough for the lever's rose beside the glass, the kick plate below it
+_LITE_STILE, _LITE_HEAD, _LITE_FOOT, _LITE_BEAD = 13.0, 14.0, 35.0, 2.0
+_TRANSOM_MIN = 20.0                             # a transom light's least height, its bar with it
+
+
 def _leaf_dims(spec):
     ca, cb, z0, cz1 = _clear_opening(spec)
+    cz1 -= spec.get("transom") or 0.0
     t = spec["thickness"]
     lx0, lx1, lz0, lz1 = ca + _LEAF_GAP, cb - _LEAF_GAP, z0 + _LEAF_UNDERCUT, cz1 - _LEAF_GAP
     ly0, ly1 = t / 2.0 - _LEAF_T / 2.0, t / 2.0 + _LEAF_T / 2.0
@@ -400,23 +408,55 @@ def _leaf_dims(spec):
         hw = min(_LOUVER_W, lx1 - lx0 - 20.0)
         mid = (lx0 + lx1) / 2.0
         hole = (mid - hw / 2.0, mid + hw / 2.0, lz0 + _LOUVER_FOOT, lz0 + _LOUVER_FOOT + _LOUVER_H)
-    return {"x": (lx0, lx1), "y": (ly0, ly1), "z": (lz0, lz1), "hole": hole}
+    glass, g = None, spec.get("glazing")
+    if g:
+        foot = lz0 + (0.5 * (lz1 - lz0) if g.get("lite") == "half" else _LITE_FOOT)
+        glass = (lx0 + _LITE_STILE, lx1 - _LITE_STILE, max(foot, hole[3] + 12.0) if hole else foot, lz1 - _LITE_HEAD)
+    return {"x": (lx0, lx1), "y": (ly0, ly1), "z": (lz0, lz1), "hole": hole, "glass": glass,
+            "hinge": (lx0 + 0.5, ly1 + 0.65)}
+
+
+def _turn(co, about):
+    """A point (cm) turned about a vertical line, about = (x, y, radians)."""
+    x, y, a = about
+    c, s = math.cos(a), math.sin(a)
+    return (x + (co[0] - x) * c - (co[1] - y) * s, y + (co[0] - x) * s + (co[1] - y) * c, co[2])
+
+
+def _box_solid(b):
+    """A box (x0, x1, y0, y1, z0, z1) as (verts, faces), for a hull that is turned."""
+    return ([(x, y, z) for x in b[:2] for y in b[2:4] for z in b[4:]],
+            [(0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1), (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3)])
 
 
 def _leaf_parts(spec):
     """A 1-3/4 in hollow-metal door leaf hung in the wall's clear opening, in the wall's frame: the leaf with hemmed
     (rounded) edges, and with hardware three butt hinges, a lever and a deadbolt on both faces, a kick plate, an
     astragal over the latch-side gap and a drip cap over the opening on the wall's face; with louver a stamped
-    chevron louver through its lower half."""
+    chevron louver through its lower half; with glazing a pane in a beaded cut-out. Turned about its hinges by the open
+    angle, all but the drip cap, which hangs on the wall."""
     d = _leaf_dims(spec)
     (lx0, lx1), (ly0, ly1), (lz0, lz1), hole = d["x"], d["y"], d["z"], d["hole"]
     t, grid = spec["thickness"], spec["gridCm"]
     parts = []
     xs, zs = [lx0, lx1], [lz0, lz1]
-    if hole:
-        xs, zs = [lx0, hole[0], hole[1], lx1], [lz0, hole[2], hole[3], lz1]
-    xs, zs = _with_grid(xs, grid), _with_grid(zs, grid)
-    parts.append(_cells(xs, zs, _keep_outside(xs, zs, hole), ly0, ly1, _along_y, min(spec["bevel"], 1.0), "leaf", 0))
+    glass = d["glass"]
+    for cut in (hole, glass):
+        if cut:
+            xs, zs = xs + [cut[0], cut[1]], zs + [cut[2], cut[3]]
+    xs, zs = _with_grid(sorted(set(xs)), grid), _with_grid(sorted(set(zs)), grid)
+    keep = [[p and q for p, q in zip(r, s)] for r, s in zip(_keep_outside(xs, zs, hole), _keep_outside(xs, zs, glass))]
+    parts.append(_cells(xs, zs, keep, ly0, ly1, _along_y, min(spec["bevel"], 1.0), "leaf", 0))
+    if glass:
+        gx0, gx1, gz0, gz1 = glass
+        g, w = spec["glazing"], _LITE_BEAD
+        parts.append(_box(gx0, gx1, t / 2.0 - g["thickness"] / 2.0, t / 2.0 + g["thickness"] / 2.0, gz0, gz1, 0.0, "glazing",
+                          g["slot"]))
+        for y0, y1 in ((ly1, ly1 + 0.3), (ly0 - 0.3, ly0)):
+            parts += [_box(gx0 - w, gx0, y0, y1, gz0 - w, gz1 + w, 0.0, "glazing bead", 1),
+                      _box(gx1, gx1 + w, y0, y1, gz0 - w, gz1 + w, 0.0, "glazing bead", 1),
+                      _box(gx0, gx1, y0, y1, gz1, gz1 + w, 0.0, "glazing bead", 1),
+                      _box(gx0, gx1, y0, y1, gz0 - w, gz0, 0.0, "glazing bead", 1)]
     if hole:
         hx0, hx1, hz0, hz1 = hole
         z = hz0 + 0.8
@@ -469,7 +509,15 @@ def _leaf_parts(spec):
         # face was 1.1 mm proud and coplanar_overlaps found it against the wall it hangs on (2026-10-18)
         parts.append(_sheet([(t + 0.25, zc + 3.5), (t + 0.25, zc + 0.6), (t + out, zc + 0.1), (t + out, zc - 1.2)],
                             0.1, a - cw - 2.0, b + cw + 2.0, _along_x, "drip cap", 1))
-    return parts, [(lx0, lx1, ly0, ly1, lz0, lz1)]
+    hull = (lx0, lx1, ly0, ly1, lz0, lz1)
+    if spec.get("openAngle"):
+        about = d["hinge"] + (math.radians(spec["openAngle"]),)
+        for p in parts:
+            if p["name"] != "drip cap":
+                p["turn"] = about
+        vs, fs = _box_solid(hull)
+        hull = ([_turn(v, about) for v in vs], fs)
+    return parts, [hull]
 
 
 def _with_grid(breaks, step):
@@ -838,7 +886,20 @@ def _kit_parts(spec):
                     tz = fz0 + _FRAME_W + 0.62 * (fz1 - fz0 - 2.0 * _FRAME_W)
                     for t0, t1 in ((fa + _FRAME_W, mx - _BAR_W / 2.0), (mx + _BAR_W / 2.0, fb - _FRAME_W)):
                         parts.append(_box(t0, t1, by0, by1, tz - _BAR_W / 2.0, tz + _BAR_W / 2.0, trim_bev, "frame", 1))
-        if spec.get("glazing"):
+        if spec.get("transom"):
+            # A TRANSOM LIGHT (2026-12-25) in the top of a door's opening: a bar over the leaf, a frame round the light, its
+            # pane, and a hull over just that part - the doorway under it stays open
+            g, zb = spec["glazing"], cz1 - spec["transom"]
+            fd = min(_FRAME_D, 0.6 * t)
+            fy0, fy1, fs, fw = t / 2.0 - fd / 2.0, t / 2.0 + fd / 2.0, 1 if spec["trim"] else 0, _FRAME_W
+            parts.append(_box(ca, cb, fy0, fy1, zb, zb + fw, trim_bev, "transom bar", fs))
+            parts.append(_box(ca, ca + fw, fy0, fy1, zb + fw, cz1, trim_bev, "transom frame", fs))
+            parts.append(_box(cb - fw, cb, fy0, fy1, zb + fw, cz1, trim_bev, "transom frame", fs))
+            parts.append(_box(ca + fw, cb - fw, fy0, fy1, cz1 - fw, cz1, trim_bev, "transom frame", fs))
+            gt = min(g["thickness"], 0.6 * fd)
+            parts.append(_box(ca + fw, cb - fw, t / 2.0 - gt / 2.0, t / 2.0 + gt / 2.0, zb + fw, cz1 - fw, 0.0, "glazing", g["slot"]))
+            hulls.append((ca, cb, fy0, fy1, zb, cz1))
+        elif spec.get("glazing"):
             # THE PANES (2026-12-11): an open window rendered a tower as a skeleton you could see through. A pane in
             # each light of the frame - between its ring, mullion and transom, abutting each, never inside one - or,
             # with no trim (no frame), one pane across the clear opening abutting the reveal; all in the middle of the
@@ -940,9 +1001,9 @@ def _measure_opening(mesh, spec, shift):
     if spec["trim"]:
         # past the lining's 0.5 cm bevel; a window's are in front of and behind its frame, which stands in the middle
         ly0, ly1 = -_CASING_PROUD + 0.2, t + _CASING_PROUD - 0.2
-        ys = (ly0 + 0.6, ly1 - 0.6) if spec["opening"] == "window" else (ly0 + 0.6, t / 2.0, ly1 - 0.6)
+        ys = (ly0 + 0.6, ly1 - 0.6) if spec["opening"] == "window" or spec.get("transom") else (ly0 + 0.6, t / 2.0, ly1 - 0.6)
     else:
-        ys = (0.1 * t, 0.5 * t, 0.9 * t)
+        ys = (0.1 * t, 0.9 * t) if spec.get("transom") else (0.1 * t, 0.5 * t, 0.9 * t)
     tree = BVHTree.FromPolygons([v.co.copy() for v in mesh.vertices], [tuple(p.vertices) for p in mesh.polygons])
     sx, sy, sz = shift
 
@@ -997,8 +1058,10 @@ def _assemble(parts, shift, segments):
         try:
             made = _bevel_part(pb, part["bevel"], segments, part.get("square", ()), part.get("convexOnly", False))
             vmap = {}
+            turn = part.get("turn")
             for v in pb.verts:
-                vmap[v] = out.verts.new(((v.co.x - sx) / 100.0, (v.co.y - sy) / 100.0, (v.co.z - sz) / 100.0))
+                x, y, z = _turn(v.co, turn) if turn else v.co
+                vmap[v] = out.verts.new(((x - sx) / 100.0, (y - sy) / 100.0, (z - sz) / 100.0))
             fmap = {}
             for f in pb.faces:
                 nf = out.faces.new([vmap[v] for v in f.verts])
@@ -1165,13 +1228,14 @@ def _kit_name(spec):
     if kind == "wall":
         label = {"none": "Wall", "door": "WallDoor", "window": "WallWindow"}[spec["opening"]]
         if spec.get("glazing"):
-            label += "Glazed"
+            label += "Transom" if spec.get("transom") else "Glazed"
         if spec.get("party"):
             label += "Party" + spec["party"].capitalize()
         size = (spec["lengthCm"], spec["heightCm"])
     elif kind in _INFILL:
         label = "Shutter" if kind == "shutter" else "DoorLeaf"
-        size = (spec["openingWidth"], spec["openingHeight"])
+        label += ("Glazed" if spec.get("glazing") else "") + ("Open" if spec.get("openAngle") else "")
+        size = (spec["openingWidth"], spec["openingHeight"] - (spec.get("transom") or 0.0))
     elif kind == "floor":
         label, size = "Floor", (spec["lengthCm"], spec["widthCm"])
     elif kind == "roof":
@@ -1234,15 +1298,16 @@ def _infill_spec(params, spec):
                          % (_LOUVER_FOOT + _LOUVER_H + 20.0, round(lw, 2), round(lh, 2)))
 
 
-def _slot_bounds(mesh, slot, shift):
+def _slot_bounds(mesh, slot, shift, turned=None):
     """The bounds (cm, in the wall's slab-corner space) of the vertices of the faces in material slot `slot`, as
-    built - what the reply measures an infill by."""
+    built - what the reply measures an infill by. turned: the turn the part was given, taken back out first."""
     idx = {i for p in mesh.polygons if p.material_index == slot for i in p.vertices}
     if not idx:
         return None
-    co = [mesh.vertices[i].co for i in idx]
-    return ([min(c[k] for c in co) * 100.0 + shift[k] for k in range(3)],
-            [max(c[k] for c in co) * 100.0 + shift[k] for k in range(3)])
+    co = [[mesh.vertices[i].co[k] * 100.0 + shift[k] for k in range(3)] for i in idx]
+    if turned:
+        co = [_turn(c, (turned[0], turned[1], -turned[2])) for c in co]
+    return [min(c[k] for c in co) for k in range(3)], [max(c[k] for c in co) for k in range(3)]
 
 
 def _infill_report(mesh, spec, shift, parts):
@@ -1255,7 +1320,9 @@ def _infill_report(mesh, spec, shift, parts):
         "x": [round(ca, 3), round(cb, 3)], "z": [round(z0, 3), round(cz1, 3)]},
         "frame": "the wall's: build the wall with the same length, height, thickness, opening, offset, trim and "
                  "pivot, and put this on the same location and rotation"}}
-    b = _slot_bounds(mesh, 0, shift)
+    d = _leaf_dims(spec) if spec["kind"] == "door_leaf" else None
+    angle = spec.get("openAngle") or 0.0
+    b = _slot_bounds(mesh, 0, shift, d["hinge"] + (math.radians(angle),) if angle else None)
     if spec["kind"] == "shutter":
         d = _shutter_dims(spec)
         out["curtain"] = {"slats": counts.get("slat", 0), "slatPitchCm": spec["slatPitch"],
@@ -1273,8 +1340,13 @@ def _infill_report(mesh, spec, shift, parts):
             out["leaf"].update({"widthCm": round(b[1][0] - b[0][0], 3), "heightCm": round(b[1][2] - b[0][2], 3),
                                 "thicknessCm": round(b[1][1] - b[0][1], 3),
                                 "clearanceCm": {"hingeSide": round(b[0][0] - ca, 3), "latchSide": round(cb - b[1][0], 3),
-                                                "head": round(cz1 - b[1][2], 3), "undercut": round(b[0][2] - z0, 3)}})
-        hole = _leaf_dims(spec)["hole"]
+                                                "head": round(cz1 - (spec.get("transom") or 0.0) - b[1][2], 3),
+                                                "undercut": round(b[0][2] - z0, 3)}})
+        out["leaf"].update({"openAngle": angle, "opensToward": "+Y",
+                            "hingeAxisCm": {"x": round(d["hinge"][0], 3), "y": round(d["hinge"][1], 3)}})
+        if d["glass"]:
+            out["leaf"]["glassCm"] = {"x": [round(v, 3) for v in d["glass"][:2]], "z": [round(v, 3) for v in d["glass"][2:]]}
+        hole = d["hole"]
         if hole:
             out["leaf"]["louverCm"] = {"x": [round(hole[0], 3), round(hole[1], 3)],
                                        "z": [round(hole[2], 3), round(hole[3], 3)]}
@@ -1321,6 +1393,46 @@ def _build_with_trim_profile(params):
         out["trimProfile"] = {"plinthHeight": prof.get("plinthHeight", keep["_PLINTH_H"]),
                               "plinthDepth": prof.get("plinthDepth", keep["_PLINTH_PROUD"]),
                               "casingWidth": prof.get("casingWidth", keep["_CASING_W"]), "units": "cm"}
+    return out
+
+
+# THE DOOR HUNG IN A WALL (2026-12-25): the wall and its leaf were two calls that had to agree on nine values
+_WALL_DOOR_KEYS = ("openAngle", "glazing", "louver", "hardware", "bevel", "color", "material", "trimColor", "trimMaterial", "name")
+_WALL_DOOR_SHARED = ("module", "length", "height", "thickness", "openingWidth", "openingHeight", "openingOffset", "sillHeight",
+                     "pivot", "trim", "transom", "uvTileCm", "gridCm", "collision", "location", "rotation", "collection")
+
+
+def _build_wall_with_door(params):
+    """build_kit_piece's door: the leaf and the wall round it, two objects in one frame. When either is refused, neither is
+    left."""
+    door = params["door"]
+    if door is True:
+        door = {}
+    if not isinstance(door, dict) or set(door) - set(_WALL_DOOR_KEYS):
+        raise MifOpError("door is true or {%s}, got %r. NOTHING was created." % (", ".join(_WALL_DOOR_KEYS), params["door"]))
+    if params.get("kind") not in (None, "wall") or params.get("opening") != "door":
+        raise MifOpError("door hangs a leaf in a wall's doorway: kind wall, opening door; this is kind %s, opening %s. NOTHING was "
+                         "created." % (params.get("kind") or "wall", params.get("opening") or "none"))
+    if params.get("name") and not door.get("name"):
+        door = dict(door, name="%s_Door" % params["name"])
+    pools = [getattr(bpy.data, p) for p in ("objects", "meshes", "materials", "collections")]
+    before = [{i.as_pointer() for i in pool} for pool in pools]
+    shared = {k: params[k] for k in _WALL_DOOR_SHARED if params.get(k) is not None}
+    try:
+        where = "door: "
+        leaf = op_build_kit_piece(dict(shared, kind="door_leaf", opening="door", thickness=params.get("thickness")
+                                       or _DEFAULTS["wall"]["thickness"], **{k: v for k, v in door.items() if v is not None}))
+        where = ""
+        out = op_build_kit_piece({k: v for k, v in params.items() if k != "door"})
+    except Exception as exc:
+        for pool, had in zip(pools, before):
+            for item in [i for i in pool if i.as_pointer() not in had]:
+                pool.remove(item)
+        if isinstance(exc, MifOpError) and where:
+            raise MifOpError(where + str(exc)) from exc
+        raise
+    out["door"] = {k: leaf.get(k) for k in ("name", "object", "leaf", "materialSlots", "collisionHulls", "triangles",
+                                            "gameReadyAsk", "warnings") if leaf.get(k) is not None}
     return out
 
 
@@ -1402,7 +1514,16 @@ def op_build_kit_piece(params):
       glazing               a window wall's panes (2026-12-11): true, or {thickness (cm, 0.3-3, default 0.6), color
                             [r,g,b], material} - a pane in each light of the frame (one across the opening with trim
                             false), in the middle of the wall, in their own slot (2, or 1 with no trim) named glazing,
-                            and a hull across the opening; the name says Glazed
+                            and a hull across the opening; the name says Glazed. On a door_leaf (2026-12-25) a pane in a
+                            beaded cut-out, lite full (default, from the kick plate up) or half
+      transom (cm)          a light over a door (2026-12-25), its height with its bar, taken from the top of the opening: the
+                            wall gets a bar, a frame, a pane (glazing's look) and a hull over that part alone; a door_leaf
+                            given the same hangs under it
+      openAngle (degrees)   a door_leaf stands open by this about its hinges, toward +Y, its hull with it: 0 (default) to 90.
+                            The reply's hingeAxisCm is where to put its pivot to swing it
+      door                  a wall with opening door: true, or {openAngle, glazing, louver, hardware, bevel, color, material,
+                            trimColor, trimMaterial, name} - builds the leaf that fits it too, its own object, in the
+                            reply's door
       collision (bool)      UCX_<name>_NN box hulls; default true
       name (str)            default SM_<Kind>_<size in cm>_01a, the first number free
       location, rotation ([x,y,z] or {x,y,z}), collection
@@ -1415,6 +1536,8 @@ def op_build_kit_piece(params):
     if isinstance(params.get("trim"), dict):
         built = _build_with_trim_profile(params)
         return built
+    if params.get("door") is not None and params.get("door") is not False:
+        return _build_wall_with_door(params)
     min_t = take_float(params, "minThicknessCm")
     if min_t is not None and not (math.isfinite(min_t) and min_t > 0.0):
         raise MifOpError("minThicknessCm is a thickness in CENTIMETERS above 0, not %r. NOTHING was created." % min_t)
@@ -1436,7 +1559,7 @@ def op_build_kit_piece(params):
     if kind == "door_leaf" and opening != "door":
         raise MifOpError("a door leaf hangs in a door opening; opening is '%s'. NOTHING was created." % opening)
     for key, kinds in (("slatPitch", ("shutter",)), ("hoodRadius", ("shutter",)), ("hardware", _INFILL),
-                       ("louver", ("door_leaf",))):
+                       ("louver", ("door_leaf",)), ("openAngle", ("door_leaf",)), ("transom", ("wall", "door_leaf"))):
         if params.get(key) is not None and kind not in kinds:
             raise MifOpError("'%s' shapes a %s; kind is '%s'. NOTHING was created." % (key, " or ".join(kinds), kind))
     if params.get("corner") is not None and kind != "corner":
@@ -1568,6 +1691,19 @@ def op_build_kit_piece(params):
         raise MifOpError("a corner's pivot is its corner - where its two grid faces meet, the point a straight wall's "
                          "pivot continues from - so pivot is corner, not '%s'. NOTHING was created." % pivot)
     spec["pivot"] = pivot
+    spec["transom"] = take_float(params, "transom", default=0.0)
+    if spec["transom"]:
+        if opening != "door":
+            raise MifOpError("a transom light stands over a door, in the top of its opening; opening is '%s'. NOTHING was "
+                             "created." % opening)
+        if not _TRANSOM_MIN <= spec["transom"] <= spec["openingHeight"] - 60.0:
+            raise MifOpError("transom is the light's height in cm with its bar, taken from the top of the %g cm opening: %g to "
+                             "%g, got %g. NOTHING was created." % (spec["openingHeight"], _TRANSOM_MIN,
+                                                                   spec["openingHeight"] - 60.0, spec["transom"]))
+    spec["openAngle"] = take_float(params, "openAngle", default=0.0)
+    if not 0.0 <= spec["openAngle"] <= 90.0:
+        raise MifOpError("openAngle is 0 (closed) to 90 degrees, got %g: the leaf hangs in the middle of the wall's thickness, and "
+                         "past square it would cut into the jamb. NOTHING was created." % spec["openAngle"])
     bev = take_float(params, "bevel", default=d["bevel"])
     bev_max = min(t * 0.3, 1.0) if kind in _INFILL else t * 0.3
     if not 0.0 <= bev <= bev_max:
@@ -1590,11 +1726,14 @@ def op_build_kit_piece(params):
     color = _color3(params, "color", {"floor": (0.40, 0.39, 0.37), "shutter": (0.55, 0.56, 0.57),
                                       "door_leaf": (0.30, 0.36, 0.42)}.get(kind, (0.62, 0.60, 0.56)))
     trim_color = _color3(params, "trimColor", (0.45, 0.46, 0.47) if kind in _INFILL else (0.80, 0.79, 0.75))
+    glazing = params.get("glazing")
+    if glazing is None and spec["transom"] and kind == "wall":
+        glazing = True                                               # a transom light is glass unless told otherwise
     has_trim_slot = trim and kind not in ("floor", "roof", "gable_end") + _INFILL
     if kind in _INFILL:
         # SLOT 1 IS THE HARDWARE: a shutter's guides, hood and coil are always there; a leaf has it with hardware
-        # or a louver
-        has_trim_slot = kind == "shutter" or spec["hardware"] or spec["louver"]
+        # or a louver, or the beads round its glass
+        has_trim_slot = kind == "shutter" or spec["hardware"] or spec["louver"] or glazing not in (None, False)
     materials = []
     for mkey, ckey, want in (("material", "color", True), ("trimMaterial", "trimColor", has_trim_slot)):
         mat_name = take(params, mkey, kind=str)
@@ -1609,18 +1748,23 @@ def op_build_kit_piece(params):
             raise MifOpError("no material named '%s'. NOTHING was created." % mat_name)
         if want:
             materials.append(bpy.data.materials.get(mat_name) if mat_name is not None else None)
-    glazing = params.get("glazing")
     glass_color = None
     spec["glazing"] = None
     if glazing is not None and glazing is not False:
-        if kind != "wall" or opening != "window":
-            raise MifOpError("glazing fills a window wall's opening (kind wall, opening window); this is a %s%s. "
-                             "NOTHING was created." % (kind, " with opening %s" % opening if kind == "wall" else ""))
+        if kind != "door_leaf" and (kind != "wall" or opening != "window") and not spec["transom"]:
+            raise MifOpError("glazing fills a window wall's opening (kind wall, opening window), a door_leaf, or the light over a "
+                             "door (transom); this is a %s%s. NOTHING was created."
+                             % (kind, " with opening %s and no transom" % opening if kind == "wall" else ""))
         if glazing is True:
             glazing = {}
-        if not isinstance(glazing, dict) or set(glazing) - {"thickness", "color", "material"}:
-            raise MifOpError("glazing is true or {thickness (cm, %g-%g, default %g), color [r,g,b], material}, got %r. "
-                             "NOTHING was created." % (_GLAZING_T[1], _GLAZING_T[2], _GLAZING_T[0], glazing))
+        leaf = kind == "door_leaf"
+        if not isinstance(glazing, dict) or set(glazing) - ({"thickness", "color", "material"} | ({"lite"} if leaf else set())):
+            raise MifOpError("glazing is true or {thickness (cm, %g-%g, default %g), color [r,g,b], material%s}, got %r. "
+                             "NOTHING was created." % (_GLAZING_T[1], _GLAZING_T[2], _GLAZING_T[0],
+                                                       ", lite full or half" if leaf else "", glazing))
+        if glazing.get("lite") not in (None, "full", "half"):
+            raise MifOpError("glazing lite is full (default) or half - the leaf's glass from the kick plate up, or its upper "
+                             "half; got %r. NOTHING was created." % (glazing["lite"],))
         g_t = take_float(glazing, "thickness", default=_GLAZING_T[0])
         if not _GLAZING_T[1] <= g_t <= _GLAZING_T[2]:
             raise MifOpError("glazing thickness is %g cm; a pane is %g to %g cm, inside the frame's bars. NOTHING was "
@@ -1632,7 +1776,13 @@ def op_build_kit_piece(params):
         if g_mat is not None and (not isinstance(g_mat, str) or bpy.data.materials.get(g_mat) is None):
             raise MifOpError("no material named %r for the glazing. NOTHING was created." % (g_mat,))
         glass_color = _color3(glazing, "color", _GLAZING_COLOR)
-        spec["glazing"] = {"thickness": g_t, "slot": len(materials)}
+        spec["glazing"] = {"thickness": g_t, "slot": len(materials), "lite": glazing.get("lite")}
+        if leaf:
+            gx0, gx1, gz0, gz1 = _leaf_dims(spec)["glass"]
+            if gx1 - gx0 < 10.0 or gz1 - gz0 < 15.0:
+                raise MifOpError("a glazed leaf keeps %g cm stiles, a %g cm head rail and what stands below the glass, which "
+                                 "leaves %.4g x %.4g cm of glass here (at least 10 x 15): a larger opening%s. NOTHING was created."
+                                 % (_LITE_STILE, _LITE_HEAD, gx1 - gx0, gz1 - gz0, ", or no louver" if spec["louver"] else ""))
         materials.append(bpy.data.materials.get(g_mat) if g_mat is not None else None)
     want_hulls = take_bool(params, "collision", default=True)
     name = take(params, "name", kind=str)
@@ -1773,6 +1923,8 @@ def op_build_kit_piece(params):
     if opening != "none":
         out["openingCm"] = {"width": spec["openingWidth"], "height": spec["openingHeight"],
                             "sill": spec["sillHeight"], "offset": spec["openingOffset"]}
+        if spec["transom"]:
+            out["transomCm"] = {"height": spec["transom"], "doorwayHeight": round(spec["openingHeight"] - spec["transom"], 3)}
     if kind in _INFILL:
         out.update(_infill_report(mesh, spec, shift, parts))
         # HOW TO JUDGE IT (2026-12-15): two pieces are made the way game_ready distrusts, on purpose
@@ -2854,7 +3006,11 @@ def _stands_on_report(out, rail_name, stand, segs, clear, ps, height):
     row["note"] = ("the bottom rail's underside, sampled every %g cm along each bay, over the top of '%s' straight below "
                    "it (world Z); negative clearance means the rail runs inside it" % (_STANDS_STEP_CM, stand.name))
     out["standsOn"] = row
-    if row.get("minClearanceCm") is not None and not row["clears"]:
+    if row.get("minClearanceCm") is None:
+        out["warnings"] = (out.get("warnings") or []) + [
+            "no part of the bottom rail is over '%s', so its clearance was not checked: nothing was measured (points are "
+            "in metres, in the railing's own space)" % stand.name]
+    elif not row["clears"]:
         need = row["bottomClearanceToClearCm"]
         out["warnings"] = (out.get("warnings") or []) + [
             "the bottom rail passes %g cm inside '%s' on segment %d (a stair's nosings stand above a straight line "
@@ -4035,7 +4191,7 @@ def _skin_armature(obj):
 
 def _basis_mesh(obj):
     """A scratch mesh of `obj`'s rest shape: the basis key's positions, no shape keys, no modifiers."""
-    me = obj.data.copy()
+    me = own_layers(obj.data.copy())
     if me.shape_keys is not None:
         basis = me.shape_keys.reference_key
         co = [0.0] * (len(me.vertices) * 3)
@@ -4091,6 +4247,7 @@ def _skinned_lod_chain(obj, arm, ratios, names, path, started):
     arm_mod = next((m for m in obj.modifiers if m.type == "ARMATURE"), None)
     base_tris = _tris(src)
     lods, made_meshes = [], []
+    surface = normal_carry.Surface(src) if normal_carry.had_custom(src) else None     # 2026-12-25: LODs keep the shading
     dg = bpy.context.evaluated_depsgraph_get()
     try:
         for n, r in zip(names, ratios):
@@ -4101,12 +4258,14 @@ def _skinned_lod_chain(obj, arm, ratios, names, path, started):
                 mod.decimate_type = "COLLAPSE"
                 mod.ratio = r
                 dg.update()
-                mesh = bpy.data.meshes.new_from_object(tmp.evaluated_get(dg))
+                mesh = own_layers(bpy.data.meshes.new_from_object(tmp.evaluated_get(dg)))
             finally:
                 remove_objects([tmp])
             made_meshes.append(mesh)
             mesh.name = n
             _resharpen(mesh)
+            if surface is not None:
+                normal_carry.carry(surface, mesh)
             rows = _bary_rows(src, mesh)
             lod = bpy.data.objects.new(n, mesh)
             coll.objects.link(lod)
@@ -4234,6 +4393,11 @@ def op_build_lod_chain(params, *, mesh_builder=None):
                             [0.8, 0.7, 0.6, 0.45]; at most 7
       file (str)            write the chain to this .fbx (centimeters, Z up, the export_mesh settings)
       overwrite (bool)      replace an existing file, default true
+      minSides (int)        a long round part (a trunk, a pipe, a rail: over 3 times as long as thick) that has this many
+                            sides or more on LOD0 keeps at least so many at every LOD, 3-64, default 8, 0 to leave it to
+                            the collapse. Such parts are reduced on their own and the rest a little further, so the LOD
+                            keeps its count; each LOD's row says it in tubes {count, keptRound, underMinSides}. Not on a
+                            skinned mesh. Found 2026-12-12: trunks of 3 to 5 sides at LOD2 read as square columns
     """
     reject_unknown(params, LOD_CHAIN_PARAMS, "build_lod_chain", _LOD_NOTES)
     started = time.perf_counter()
@@ -4258,6 +4422,9 @@ def op_build_lod_chain(params, *, mesh_builder=None):
     if any(b >= a for a, b in zip(ratios, ratios[1:])):
         raise MifOpError("ratios must fall from one LOD to the next, got %s. NOTHING was created." % ratios)
     overwrite = take_bool(params, "overwrite", default=True)
+    min_sides = take_int(params, "minSides", default=8)
+    if min_sides != 0 and not 3 <= min_sides <= 64:
+        raise MifOpError("minSides is 3-64 sides, or 0 to let the collapse decide, got %d. NOTHING was created." % min_sides)
     raw_path = take(params, "file", kind=str)
     if raw_path is not None and not raw_path.lower().endswith(".fbx"):
         raise MifOpError("'file' must end in .fbx - a LOD group is an FBX node type. NOTHING was created.")
@@ -4328,13 +4495,15 @@ def op_build_lod_chain(params, *, mesh_builder=None):
     # reduced from the same evaluated mesh - so ratios are measured against those
     dg = bpy.context.evaluated_depsgraph_get()
     if obj.modifiers:
-        evaluated = bpy.data.meshes.new_from_object(obj.evaluated_get(dg))
+        evaluated = own_layers(bpy.data.meshes.new_from_object(obj.evaluated_get(dg)))
         try:
             base_tris = _tris(evaluated)
+            surface = normal_carry.Surface(evaluated) if normal_carry.had_custom(evaluated) else None
         finally:
             bpy.data.meshes.remove(evaluated)
     else:
         base_tris = _tris(obj.data)
+        surface = normal_carry.Surface(obj.data) if normal_carry.had_custom(obj.data) else None
     if base_tris < 8:
         raise MifOpError("'%s' has %d triangles; there is nothing to reduce. NOTHING was created." % (base, base_tris))
 
@@ -4351,8 +4520,26 @@ def op_build_lod_chain(params, *, mesh_builder=None):
     coll = colls[0]
     lods = []
     made = []
+    keeper, tube_rows = None, []
     try:
+        if min_sides and mesh_builder is None:
+            from . import lod_tubes                          # noqa: PLC0415
+            whole = own_layers(bpy.data.meshes.new_from_object(obj.evaluated_get(dg)))
+            try:
+                keeper = lod_tubes.Keeper(whole, min_sides)
+            finally:
+                bpy.data.meshes.remove(whole)
         for n, r in zip(names, ratios):
+            if keeper is not None and keeper.tubes:
+                mesh, row = keeper.build(r, n, lambda m, deg: _resharpen(m, deg or _LOD_SHARP_DEG))
+                if surface is not None:
+                    normal_carry.carry(surface, mesh)
+                tube_rows.append(row)
+                lod = bpy.data.objects.new(n, mesh)
+                made.append(lod)
+                coll.objects.link(lod)
+                lods.append(lod)
+                continue
             if mesh_builder is not None:
                 mesh = mesh_builder(n, r)
                 lod = bpy.data.objects.new(n, mesh)
@@ -4369,11 +4556,13 @@ def op_build_lod_chain(params, *, mesh_builder=None):
             mod.decimate_type = "COLLAPSE"
             mod.ratio = r
             dg.update()
-            mesh = bpy.data.meshes.new_from_object(tmp.evaluated_get(dg))
+            mesh = own_layers(bpy.data.meshes.new_from_object(tmp.evaluated_get(dg)))
             remove_objects([tmp])
             made.remove(tmp)
             mesh.name = n
             _resharpen(mesh)
+            if surface is not None:
+                normal_carry.carry(surface, mesh)
             lod = bpy.data.objects.new(n, mesh)
             coll.objects.link(lod)
             made.append(lod)
@@ -4400,6 +4589,9 @@ def op_build_lod_chain(params, *, mesh_builder=None):
             except ReferenceError:
                 pass
         raise
+    finally:
+        if keeper is not None:
+            keeper.close()
     # the object keeps its own modifiers; the LODs were made from its evaluated result
     rows = [{"lod": 0, "object": obj.name, "ratioAsked": 1.0, "triangles": base_tris, "ratioAchieved": 1.0,
              "uvLayers": [u.name for u in obj.data.uv_layers],
@@ -4410,8 +4602,16 @@ def op_build_lod_chain(params, *, mesh_builder=None):
                      "ratioAchieved": round(t / float(max(1, base_tris)), 4),
                      "uvLayers": [u.name for u in lod.data.uv_layers],
                      "colorAttributes": [c.name for c in lod.data.color_attributes],
-                     "sharpEdges": sum(1 for e in lod.data.edges if e.use_edge_sharp)})
+                     "sharpEdges": sum(1 for e in lod.data.edges if e.use_edge_sharp),
+                     **({"tubes": tube_rows[i]} if tube_rows else {})})
     notes = []
+    if keeper is not None and keeper.left_out:
+        notes.append("%d long round part(s) past the %d longest were left to the collapse; minSides was not held on them."
+                     % (keeper.left_out, len(keeper.tubes)))
+    over = [row for row in rows[1:] if row.get("tubes") and row["ratioAchieved"] > 1.25 * row["ratioAsked"]]
+    if over:
+        notes.append("%s kept more triangles than asked: its round parts need %d sides. A lower minSides, or fewer segments "
+                     "on LOD0, brings it down." % (", ".join(row["object"] for row in over), min_sides))
     if obj.modifiers:
         notes.append("'%s' has %d modifier(s): LOD0 exports through them and the LODs were reduced from the same "
                      "evaluated result, so LOD0 reaches Unreal with %d triangles, not the %d of its mesh data."
@@ -4451,10 +4651,14 @@ def op_build_lod_chain(params, *, mesh_builder=None):
 # create_mesh's. Each part is a closed solid when its ends are closed, and its winding is checked by signed volume.
 
 _LATHE_KEYS = ("name", "profile", "segments", "axis", "caps", "smooth", "uvScale", "location", "rotation", "scale",
-               "collection", "takeOverName", "material", "lightmap", "direction", "bone", "closedProfile", "thickness")
+               "collection", "takeOverName", "material", "lightmap", "direction", "bone", "closedProfile", "thickness",
+               "flutes")
+_FLUTE_KEYS = ("count", "depth", "from", "to", "width", "ends", "asDetail")
 _TUBE_KEYS = ("name", "points", "start", "end", "sag", "samples", "radius", "sides", "closed", "caps", "smooth",
               "uvScale", "location", "rotation", "scale", "collection", "takeOverName", "material", "surface", "lift",
-              "step", "hangEnds", "endCaps", "stoppers", "smoothPath", "pathSamples", "ends", "strands", "twist", "lightmap")
+              "step", "hangEnds", "endCaps", "stoppers", "smoothPath", "pathSamples", "ends", "strands", "twist", "lightmap",
+              "scroll", "endRadius", "triangles")
+_SCROLL_KEYS = ("shape", "turns", "eye", "normal", "mirror")
 _TUBE_ENDS = ("FLAT", "ROUND", "OPEN")
 _AXES = {"Z": ((1, 0, 0), (0, 1, 0), (0, 0, 1)), "Y": ((0, 0, 1), (1, 0, 0), (0, 1, 0)),
          "X": ((0, 1, 0), (0, 0, 1), (1, 0, 0))}
@@ -4640,6 +4844,171 @@ def _lathe_self_crossing(prof):
     return False
 
 
+def _flutes_read(raw, prof, segs_given, thickness, tail):
+    """flutes as numbers, refused before anything exists: (row dict, the angle table [(share of a turn, cut 0-1)])."""
+    if not isinstance(raw, dict) or set(raw) - set(_FLUTE_KEYS) or raw.get("count") is None or raw.get("depth") is None:
+        raise MifOpError("flutes is {count, depth, from, to, width, ends, asDetail}, count and depth required; got %r. %s"
+                         % (raw, tail))
+    count = take_int(raw, "count")
+    depth, width = take_float(raw, "depth"), take_float(raw, "width", default=1.0)
+    hs = [h for _r, h in prof]
+    lo, hi = take_float(raw, "from", default=min(hs)), take_float(raw, "to", default=max(hs))
+    ends = str(take(raw, "ends", default="ROUND", kind=str)).upper()
+    if not 3 <= count <= 256:
+        raise MifOpError("flutes.count is 3-256, got %d. %s" % (count, tail))
+    if not 0.2 <= width <= 1.0:
+        raise MifOpError("flutes.width is the share of each step the groove takes, 0.2-1 (1: the grooves meet at a sharp "
+                         "edge), got %g. %s" % (width, tail))
+    if not depth > 0:
+        raise MifOpError("flutes.depth is above 0 metres, got %g. %s" % (depth, tail))
+    if thickness is not None and depth >= abs(thickness):
+        raise MifOpError("flutes %g deep would cut through a wall %g thick. %s" % (depth, abs(thickness), tail))
+    if not hi > lo:
+        raise MifOpError("flutes.from is below flutes.to, both heights h on the profile (%g to %g); got %g and %g. %s"
+                         % (min(hs), max(hs), lo, hi, tail))
+    if ends not in ("ROUND", "SQUARE"):
+        raise MifOpError("flutes.ends is ROUND (each groove runs out, the default) or SQUARE, got %r. %s" % (ends, tail))
+    per = 8 if segs_given is None else max(4, int(round(segs_given / float(count))))
+    if width <= 0.999:
+        per += 1 - per % 2                                      # an odd count puts a point at the bottom of the groove
+    if count * per > 4096:
+        raise MifOpError("%d flutes at %d segments each is over 4096 round. %s" % (count, per, tail))
+    table = []
+    for f in range(count):
+        for i in range(per):
+            # at width 1 a groove's last point is the next one's first; below it both edges of the land are points
+            p = -0.5 * width + width * i / (per if width > 0.999 else per - 1)
+            table.append(((f + 0.5 + p) / count, max(0.0, 1.0 - (2.0 * p / width) ** 2)))
+    return {"count": count, "depth": depth, "width": width, "from": lo, "to": hi, "ends": ends, "per": per}, table
+
+
+def _flute_rows(prof, carry, n_out, fl, tail):
+    """Each profile point's groove depth, with rows added where the grooves run out: (prof, carry, cuts [(normal r, normal
+    h, depth)]). The grooves take the longest stretch of the outer profile between from and to, follow its slope, and are
+    never deeper than half their own width there, so a narrow neck keeps its shape."""
+    outer, rest = list(prof[:n_out]), list(prof[n_out:])
+    mats = list(carry[:n_out]) if carry is not None else None
+    eps = 1e-9
+
+    def split(i, t):
+        a, b = outer[i], outer[i + 1]
+        if min(t, 1.0 - t) * math.dist(a, b) < 1e-6:
+            return
+        outer.insert(i + 1, (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t))
+        if mats is not None:
+            mats.insert(i + 1, mats[i])
+    for h in (fl["from"], fl["to"]):
+        i = 0
+        while i < len(outer) - 1:
+            a, b = outer[i][1], outer[i + 1][1]
+            if min(a, b) + eps < h < max(a, b) - eps:
+                split(i, (h - a) / (b - a))
+                i += 1
+            i += 1
+    runs, run = [], []
+    for i, (r, h) in enumerate(outer):
+        if fl["from"] - eps <= h <= fl["to"] + eps and r > 1e-9:
+            run.append(i)
+        else:
+            runs.append(run)
+            run = []
+    runs.append(run)
+    best = max(runs, key=lambda q: sum(math.dist(outer[a], outer[b]) for a, b in zip(q, q[1:])))
+    if len(best) < 2:
+        raise MifOpError("no stretch of the profile lies between flutes.from %g and flutes.to %g off the axis. %s"
+                         % (fl["from"], fl["to"], tail))
+    first, last = best[0], best[-1]
+
+    def half(r):
+        return math.pi * r * fl["width"] / fl["count"]                      # half a groove's width at radius r
+    length = sum(math.dist(outer[a], outer[a + 1]) for a in range(first, last))
+    runout = [0.0, 0.0]
+    if fl["ends"] == "ROUND":
+        runout = [min(half(outer[first][0]), length / 3.0), min(half(outer[last][0]), length / 3.0)]
+        # rows inside each run-out, closer together toward its end, so the groove ends in a curve and not in a ramp
+        for m in [runout[0] * s for s in (0.08, 0.3, 0.62, 1.0)] + [length - runout[1] * s for s in (1.0, 0.62, 0.3, 0.08)]:
+            d = 0.0
+            for i in range(first, last):
+                step = math.dist(outer[i], outer[i + 1])
+                if d + step >= m - eps:
+                    before = len(outer)
+                    split(i, (m - d) / step)
+                    last += len(outer) - before
+                    break
+                d += step
+    sign = 1.0 if sum(b[1] - a[1] for a, b in zip(outer, outer[1:])) >= 0 else -1.0  # walked upward, outward is (dh, -dr)
+    cuts, d, shallow = [], 0.0, fl["depth"]
+    for i, (r, _h) in enumerate(outer):
+        if not first <= i <= last:
+            cuts.append((0.0, 0.0, 0.0))
+            continue
+        if i > first:
+            d += math.dist(outer[i - 1], outer[i])
+        nr = nh = 0.0
+        for j in (i - 1, i):
+            if first <= j < last:
+                ln = math.dist(outer[j], outer[j + 1])
+                nr += sign * (outer[j + 1][1] - outer[j][1]) / ln
+                nh -= sign * (outer[j + 1][0] - outer[j][0]) / ln
+        ln = math.hypot(nr, nh) or 1.0
+        fade = 1.0
+        for near, e in ((d, runout[0]), (length - d, runout[1])):
+            if 0 < e and near < e:
+                fade = min(fade, math.sqrt(max(0.0, 1.0 - (1.0 - max(near, 0.0) / e) ** 2)))
+        full = min(fl["depth"], half(r))
+        shallow = min(shallow, full)
+        cuts.append((nr / ln, nh / ln, full * fade))
+    if shallow < fl["depth"] - 1e-9:
+        fl["shallowest"] = round(shallow, 6)
+    if mats is not None:
+        carry = mats + list(carry[n_out:])
+    return outer + rest, carry, cuts + [(0.0, 0.0, 0.0)] * len(rest)
+
+
+def _flutes_finish(me, fl, turn, rows, cuts, prof, ez, smooth):
+    """The reply's flutes block, its depth measured on the mesh; and the edge between two grooves marked sharp, for smooth
+    shading across it would round every flute into a wave."""
+    if smooth:
+        crest = {(rows[j][k], rows[j + 1][k]) for j in range(len(rows) - 1) for k in range(len(turn))
+                 if turn[k][1] < 1e-9 and max(cuts[j][2], cuts[j + 1][2]) > 0}
+        for e in me.edges:
+            a, b = e.vertices
+            if (a, b) in crest or (b, a) in crest:
+                e.use_edge_sharp = True
+        if hasattr(me, "use_auto_smooth"):                                   # before 4.1 a sharp edge shows only with this on
+            me.use_auto_smooth, me.auto_smooth_angle = True, math.pi
+    mid = max(range(len(turn)), key=lambda k: turn[k][1])
+    deepest = 0.0
+    for j, (nr, nh, deep) in enumerate(cuts):
+        if deep > 0:
+            co = me.vertices[rows[j][mid]].co
+            hh = co.dot(ez)
+            deepest = max(deepest, (prof[j][0] - (co - ez * hh).length) * nr + (prof[j][1] - hh) * nh)
+    return {"count": fl["count"], "depth": fl["depth"], "depthMeasured": round(deepest, 6), "from": fl["from"],
+            "to": fl["to"], "width": fl["width"], "ends": fl["ends"], "segmentsEach": fl["per"],
+            "shallowest": fl.get("shallowest"), "triangles": sum(len(p.vertices) - 2 for p in me.polygons)}
+
+
+def _lathe_detail_pair(params):
+    """flutes.asDetail: the plain turned part, and the fluted one beside it as the detail mesh a normal map is baked from."""
+    out = op_build_lathe({k: v for k, v in params.items() if k != "flutes"})
+    flutes = {k: v for k, v in params["flutes"].items() if k != "asDetail"}
+    try:
+        high = op_build_lathe(dict({k: v for k, v in params.items() if k not in ("lightmap", "segments", "takeOverName")},
+                                   flutes=flutes, name=out["name"] + "_detail"))
+    except Exception:
+        obj = bpy.data.objects[out["name"]]
+        me = obj.data
+        remove_objects([obj])
+        if not me.users:
+            bpy.data.meshes.remove(me)
+        raise
+    out["detail"] = {"name": high["name"], "triangles": high["flutes"]["triangles"], "flutes": high["flutes"],
+                     "next": "bl_recipe_detail_bake(object='%s', detail='%s') bakes the flutes into its normal map; hide or "
+                             "delete the detail mesh after" % (out["name"], high["name"])}
+    return out
+
+
 def op_build_lathe(params):
     """Revolve a profile [[r, h], ...] round an axis into a closed or open solid of revolution - a can, a bottle, a post.
 
@@ -4681,9 +5050,19 @@ def op_build_lathe(params):
     the ends into one closed shell. The reply's frame says the axis used; wall gives the inner line. Refused: axis with
     direction or bone, a zero direction, a bone the armature lacks, a closed profile under three points or crossing
     itself (a wall thicker than the profile's bend), a wall pushed past the axis, caps on a closed profile.
+
+    FLUTES (2026-12-25: every vase with fluting was cut by hand, or left plain). flutes {count, depth} cuts that many
+    grooves into the outside, evenly round it, each depth metres deep along the surface's own normal. from, to: the
+    heights h they run between (default the whole profile); ends ROUND (default: each groove runs out in a curve) or
+    SQUARE; width the share of each step a groove takes (default 1: grooves meet at a sharp edge; 0.7 leaves flat lands
+    between). segments then is the total round, rounded to whole flutes (default 8 a flute). Where the part is too narrow
+    for the depth the groove is as deep as half its width, and the reply's flutes.shallowest says so. asDetail true
+    leaves the part plain and makes the fluted one beside it, <name>_detail, for bl_recipe_detail_bake.
     """
     tail = "NOTHING was created."
     reject_unknown(params, _LATHE_KEYS, "build_lathe")
+    if isinstance(params.get("flutes"), dict) and params["flutes"].get("asDetail"):
+        return _lathe_detail_pair(params)
     want_lightmap = take_bool(params, "lightmap", default=False)
     raw = params.get("profile")
     if not isinstance(raw, (list, tuple)) or len(raw) < 2:
@@ -4766,17 +5145,30 @@ def op_build_lathe(params):
             raise MifOpError("the closed profile crosses itself%s - the revolved wall would pass through itself. %s"
                              % (" (thickness %g is more than the profile's bend can take)" % thickness
                                 if thickness is not None else "", tail))
+    fl, turn, cuts = None, [(k / float(segs), 0.0) for k in range(segs)], [(0.0, 0.0, 0.0)] * len(prof)
+    if params.get("flutes") is not None:
+        if closed_prof and thickness is None:
+            raise MifOpError("flutes go into the outside of an open profile (with thickness, too); a closedProfile has no "
+                             "one outside. %s" % tail)
+        n_out = len(prof) // 2 if thickness is not None else len(prof)
+        fl, turn = _flutes_read(params["flutes"], prof[:n_out], take_int(params, "segments", default=None), thickness, tail)
+        segs = len(turn)
+        if quad_caps and segs % 4:
+            raise MifOpError("caps quads needs segments a multiple of 4, and these flutes make %d. %s" % (segs, tail))
+        prof, carry, cuts = _flute_rows(prof, carry, n_out, fl, tail)
+    share = [t for t, _c in turn] + [1.0 + turn[0][0]]
     verts, rows = [], []
-    for r, h in prof:
+    for (r, h), (nr, nh, deep) in zip(prof, cuts):
         if r < 1e-9:
             rows.append([len(verts)])
             verts.append(list(ez * h))
             continue
         row = []
-        for k in range(segs):
-            t = 2 * math.pi * k / segs
+        for s, cut in turn:
+            t = 2 * math.pi * s
+            r1, h1 = r - nr * deep * cut, h - nh * deep * cut
             row.append(len(verts))
-            verts.append(list(ex * (r * math.cos(t)) + ey * (r * math.sin(t)) + ez * h))
+            verts.append(list(ex * (r1 * math.cos(t)) + ey * (r1 * math.sin(t)) + ez * h1))
         rows.append(row)
     circ = 2 * math.pi * max(r for r, _ in prof)
     loop = prof + [prof[0]] if closed_prof else prof
@@ -4792,7 +5184,7 @@ def op_build_lathe(params):
         v0, v1 = along[j] / uv_scale, along[j + 1] / uv_scale
         for k in range(segs):
             k1 = (k + 1) % segs
-            u0, u1 = circ * k / segs / uv_scale, circ * (k + 1) / segs / uv_scale
+            u0, u1 = circ * share[k] / uv_scale, circ * share[k + 1] / uv_scale
             if len(a) == 1 and len(b) == 1:
                 continue
             if len(a) == 1:
@@ -4839,6 +5231,8 @@ def op_build_lathe(params):
         vol = -vol
     out = _build_through_create_mesh(params, verts, faces, uvs, smooth, "Lathe", "build_lathe",
                                      face_mats if carry is not None else None)
+    if fl is not None:
+        out["flutes"] = _flutes_finish(bpy.data.objects[out["name"]].data, fl, turn, rows, cuts, prof, ez, smooth)
     if carry is not None:
         out["profileMaterials"] = {"slots": list(dict.fromkeys(face_mats)), "segments": [carry[j] for j in pairs],
                                    "caps": {end: carry[0 if end == "start" else -1] for end in capped} or None}
@@ -5034,8 +5428,11 @@ def _tube_tangents_frames(pts, closed):
 
 def _tube_sweep(pts, closed, radius, sides, uv_scale, ends, phase=0.0):
     """(verts, faces, uvs, along) of one round tube along pts. ends: FLAT (a fan cap), ROUND (a hemisphere) or OPEN.
-    phase turns the ring (radians): four sides at pi/4 is a square bar with its faces on the frame's axes."""
+    phase turns the ring (radians): four sides at pi/4 is a square bar with its faces on the frame's axes. radius may be a
+    list, one per point: a taper."""
     m = len(pts)
+    rad = list(radius) if isinstance(radius, (list, tuple)) else [radius] * m
+    radius = max(rad)
     tangents, frames = _tube_tangents_frames(pts, closed)
     verts, rings = [], []
     for i, (p, t, (nx, bx)) in enumerate(zip(pts, tangents, frames)):
@@ -5056,7 +5453,7 @@ def _tube_sweep(pts, closed, radius, sides, uv_scale, ends, phase=0.0):
                     bend.normalize()
                     off = off + bend * off.dot(bend) * (widen - 1.0)
             ring.append(len(verts))
-            verts.append(list(p + off * radius))
+            verts.append(list(p + off * rad[i]))
         rings.append(ring)
     along = [0.0]
     for i in range(1, m + (1 if closed else 0)):
@@ -5076,7 +5473,7 @@ def _tube_sweep(pts, closed, radius, sides, uv_scale, ends, phase=0.0):
             _cap_fan(verts, faces, uvs, ring, rev)
     elif not closed and ends == "ROUND":
         for ring, i, sign in ((rings[0], 0, -1.0), (rings[-1], m - 1, 1.0)):
-            _cap_dome(verts, faces, uvs, ring, pts[i], tangents[i] * sign, frames[i], radius, sides, sign < 0)
+            _cap_dome(verts, faces, uvs, ring, pts[i], tangents[i] * sign, frames[i], rad[i], sides, sign < 0)
     return verts, faces, uvs, along
 
 
@@ -5143,6 +5540,127 @@ def _smooth_path(pts, closed, per_span):
     return out
 
 
+def _scroll_path(raw, start, end, tail):
+    """A dense path (about a point a degree) of a SPIRAL (start its outer end, end the middle of its eye) or an S (an eye
+    round start and one round end, curling opposite ways and meeting in the middle): (points, the scroll as read)."""
+    raw = {} if raw is True else raw
+    if not isinstance(raw, dict) or set(raw) - set(_SCROLL_KEYS):
+        raise MifOpError("scroll is {shape SPIRAL | S, turns, eye, normal, mirror}, got %r. %s" % (raw, tail))
+    shape = str(take(raw, "shape", default="SPIRAL", kind=str)).upper()
+    turns, eye = take_float(raw, "turns", default=2.0), take_float(raw, "eye", default=0.2)
+    if shape not in ("SPIRAL", "S"):
+        raise MifOpError("scroll.shape is SPIRAL or S, got %r. %s" % (shape, tail))
+    if not 0.25 <= turns <= 12:
+        raise MifOpError("scroll.turns is 0.25-12 (for an S, at each end), got %g. %s" % (turns, tail))
+    if not 0.02 <= eye <= 0.9:
+        raise MifOpError("scroll.eye is the inner radius as a share of the outer, 0.02-0.9, got %g. %s" % (eye, tail))
+    a, b = Vector(finite_floats(list(start), "start")), Vector(finite_floats(list(end), "end"))
+    if (b - a).length < 1e-9:
+        raise MifOpError("a scroll's start and end are on one spot. %s" % tail)
+    ax = (a - b).normalized()
+    if raw.get("normal") is not None:
+        if not isinstance(raw["normal"], (list, tuple)) or len(raw["normal"]) != 3:
+            raise MifOpError("scroll.normal is [x, y, z], the way the scroll faces. %s" % tail)
+        nrm = Vector(finite_floats(list(raw["normal"]), "scroll.normal"))
+    else:                                                       # faces -Y, the front view; one laid along Y faces up
+        nrm = Vector((0, -1, 0)) if abs(ax.y) < 0.9 else Vector((0, 0, 1))
+    nrm = nrm - ax * nrm.dot(ax)
+    if nrm.length < 1e-6:
+        raise MifOpError("scroll.normal is the direction the flat of the scroll faces, square to the line from start to "
+                         "end; got one along that line. %s" % tail)
+    nrm.normalize()
+    side = nrm.cross(ax) * (-1.0 if take_bool(raw, "mirror", default=False) else 1.0)
+    n = max(90, int(round(360 * turns)))
+
+    def spiral(centre, out_dir, big):
+        """From the outer end at centre + out_dir * big, inward."""
+        row = []
+        for k in range(n + 1):
+            ang = 2 * math.pi * turns * k / n
+            row.append(centre + (out_dir * math.cos(ang) + side * math.sin(ang)) * (big * eye ** (k / float(n))))
+        return row
+    if shape == "SPIRAL":
+        pts = spiral(b, ax, (a - b).length)
+    else:
+        mid = (a + b) / 2
+        # the second half is the first turned half round the middle, so the two meet there in one direction
+        one = spiral(a, -ax, (a - mid).length)
+        pts = list(reversed(one)) + [mid * 2 - p for p in one[1:]]
+    return pts, {"shape": shape, "turns": turns, "eye": eye, "normal": rnd(list(nrm)), "stepsPerTurn": n / turns}
+
+
+def _scroll_gap(pts, rad, per_turn):
+    """The smallest free space between one turn and the next, or None for less than a turn."""
+    k = int(round(per_turn))
+    gaps = [(pts[i] - pts[i + k]).length - rad[i] - rad[i + k] for i in range(0, len(pts) - k, 5)]
+    return min(gaps) if gaps else None
+
+
+def _tube_budget(pts, closed, rad, budget, sides, ends, tail):
+    """Spend `budget` triangles on a dense path: how many sides, and where its rings go. The corner at a ring stands off the
+    true curve by (R + r)(1 - cos(half its turn)); the rings are set so that is about the same everywhere, a little closer
+    where the bend is tight, and the number of sides is the one that leaves the outline smoothest. (points, radii, sides, facts)"""
+    m = len(pts)
+    segs = m if closed else m - 1
+    lens = [max((pts[(i + 1) % m] - pts[i]).length, 1e-12) for i in range(segs)]
+    turn = [0.0] * m
+    for i in range(m):
+        if closed or 0 < i < m - 1:
+            turn[i] = (pts[i] - pts[i - 1]).angle(pts[(i + 1) % m] - pts[i], 0.0)
+    dens = []                                                   # per dense piece: half of the turn at each of its ends
+    for i in range(segs):
+        kappa = 0.5 * (turn[i] + turn[(i + 1) % m]) / lens[i]
+        # by that error alone a small eye got long pieces, whose corners show; the last factor gives tight bends more
+        dens.append(math.sqrt(kappa + kappa * kappa * rad[i]) * kappa ** 0.25 * lens[i])
+    total = sum(dens)
+    even = (0.1 * total if total > 1e-12 else 1.0) / sum(lens)  # a straight run still gets a few rings
+    cum = [0.0]
+    for d, ln in zip(dens, lens):
+        cum.append(cum[-1] + d + even * ln)
+
+    def place(rings):
+        steps = rings if closed else rings - 1
+        out, rr, j = [], [], 0
+        for k in range(rings):
+            want = cum[-1] * k / steps
+            while j < segs - 1 and cum[j + 1] < want:
+                j += 1
+            t = min(1.0, max(0.0, (want - cum[j]) / (cum[j + 1] - cum[j])))
+            out.append(pts[j].lerp(pts[(j + 1) % m], t))
+            rr.append(rad[j] + (rad[(j + 1) % m] - rad[j]) * t)
+        return out, rr
+
+    def off(p, r):
+        """(how far the worst corner stands off the curve, the sharpest turn between two pieces)"""
+        worst, sharp, q = 0.0, 0.0, len(p)
+        for i in range(q):
+            if closed or 0 < i < q - 1:
+                before, after = p[i] - p[i - 1], p[(i + 1) % q] - p[i]
+                th = before.angle(after, 0.0)
+                if th > 1e-6:
+                    big = 0.5 * (before.length + after.length) / th
+                    worst, sharp = max(worst, (big + r[i]) * (1.0 - math.cos(th / 2.0))), max(sharp, th)
+        return worst, sharp
+    best = None
+    for s in ([sides] if sides else range(5, 33)):
+        caps = 0 if closed or ends == "OPEN" else 2 * s if ends == "FLAT" else 2 * s * (2 * max(2, s // 4) - 1)
+        rings = min(4000, int((budget - caps) // (2 * s)) + (0 if closed else 1))
+        if rings < 4:
+            continue
+        p, r = place(rings)
+        path_off, sharp = off(p, r)
+        round_off = max(rad) * (1.0 - math.cos(math.pi / s))
+        score = max(path_off, 0.35 * round_off)                 # smooth shading hides a side's edge, not the outline's
+        if best is None or score < best[0]:
+            best = (score, p, r, s, {"rings": rings, "sides": s, "offCurve": round(path_off, 6),
+                                     "offRound": round(round_off, 6), "sharpestTurnDeg": round(math.degrees(sharp), 2),
+                                     "triangles": 2 * s * (rings - (0 if closed else 1)) + caps, "budget": budget})
+    if best is None:
+        raise MifOpError("%d triangles do not make a tube%s: it takes at least 4 rings of %d sides and its ends. %s"
+                         % (budget, " of %d sides" % sides if sides else "", sides or 5, tail))
+    return best[1:]
+
+
 def _tube_strands(raw, radius, tail):
     """strands: a count (that many tubes of radius, touching round the path) or [{radius, offset, angle}] (offset metres
     from the path, angle degrees round it). Returns [(radius, offset, angle radians)]."""
@@ -5185,6 +5703,16 @@ def op_build_tube(params):
 
     Refused before anything exists: points with start/end, neither, fewer than two points, two consecutive points on one
     spot, radius not above 0, sag below 0, sides or samples out of range, sag with points.
+
+    A SCROLL, A TAPER AND A TRIANGLE BUDGET (2026-12-25: scrolls typed as points came out angular). scroll {shape, turns,
+    eye, normal, mirror} with start and end winds the path: SPIRAL (default) from its outer end at start round an eye at
+    end, S an eye round start and one round end curling opposite ways. turns (default 2; an S has them at each end), eye
+    the inner radius as a share of the outer (default 0.2), normal the way its flat faces (default -Y, the front), mirror
+    curls it the other way. endRadius tapers the tube from radius to that at its end (an S: from radius in the middle to
+    it at both eyes). triangles is a budget: the rings go where the bend is tight and the number of sides matches them,
+    and the reply's curve says the triangles spent, how far a corner stands off the true curve and the sharpest turn
+    between two pieces. It needs a curve: scroll (default budget 1200), smoothPath, or start and end with sag. A scroll
+    whose turns would touch is refused, with the overlap.
     """
     tail = "NOTHING was created."
     reject_unknown(params, _TUBE_KEYS, "build_tube")
@@ -5229,6 +5757,28 @@ def op_build_tube(params):
         raise MifOpError("twist turns strands round the path; pass strands too. %s" % tail)
     if strand_rows is not None and (params.get("endCaps") is not None or params.get("stoppers") is not None):
         raise MifOpError("endCaps and stoppers finish one cord; with strands pass ends instead. %s" % tail)
+    scroll, budget = params.get("scroll") or None, take_int(params, "triangles", default=None)
+    if scroll is not None and has_pts:
+        raise MifOpError("a scroll winds between start and end; points give the path themselves. %s" % tail)
+    if budget is None and scroll is not None:
+        budget = 1200
+    if budget is not None:
+        if not 60 <= budget <= 2000000:
+            raise MifOpError("triangles is a budget of 60 to 2000000, got %d. %s" % (budget, tail))
+        clash = [k for k in ("samples", "pathSamples", "step", "surface", "hangEnds", "strands", "endCaps", "stoppers")
+                 if params.get(k) is not None]
+        if clash:
+            raise MifOpError("triangles (and a scroll) sets the path's rings itself: not with %s. %s"
+                             % (", ".join(clash), tail))
+        if scroll is None and not smooth_path and not (params.get("sag") or 0) > 0:
+            raise MifOpError("triangles spends its budget where a curve bends: pass scroll, smoothPath, or start and end with "
+                             "sag; for straight pieces set sides. %s" % tail)
+        per_span = 64
+    end_radius = take_float(params, "endRadius", default=None)
+    if end_radius is not None and (not end_radius > 0 or closed or strand_rows is not None or params.get("endCaps")
+                                   or params.get("stoppers")):
+        raise MifOpError("endRadius tapers one open tube to a radius above 0 at its end; not with closed, strands, endCaps "
+                         "or stoppers. %s" % tail)
     if has_pts:
         if params.get("sag") is not None or params.get("samples") is not None:
             raise MifOpError("sag and samples hang a cable between start and end; points give the path itself. %s" % tail)
@@ -5252,7 +5802,12 @@ def op_build_tube(params):
             raise MifOpError("sag must be 0 or above (metres below the straight line), got %g. %s" % (sag, tail))
         if not 1 <= n <= 1000:
             raise MifOpError("samples must be 1-1000, got %d. %s" % (n, tail))
-        pts = _catenary(a, b, sag, n)
+        if scroll is not None:
+            if params.get("sag") is not None:
+                raise MifOpError("sag hangs a cable; a scroll winds. Pass one. %s" % tail)
+            pts, scroll = _scroll_path(scroll, params["start"], params["end"], tail)
+        else:
+            pts = _catenary(a, b, sag, n if budget is None else 400)
     if smooth_path:
         if not has_pts:
             raise MifOpError("smoothPath curves a path of points; a hanging cable is already smooth. %s" % tail)
@@ -5335,9 +5890,27 @@ def op_build_tube(params):
     for i in range(len(pts) - (0 if closed else 1)):
         if (pts[(i + 1) % len(pts)] - pts[i]).length < 1e-9:
             raise MifOpError("points %d and %d are on one spot. %s" % (i, (i + 1) % len(pts), tail))
+    radii, curve = [radius] * len(pts), None
+    if end_radius is not None:
+        d = [0.0]
+        for p, q in zip(pts, pts[1:]):
+            d.append(d[-1] + (q - p).length)
+        shares = [x / d[-1] for x in d]
+        if scroll is not None and scroll["shape"] == "S":
+            shares = [abs(2.0 * x - 1.0) for x in shares]                    # thickest in the middle, thin at both eyes
+        radii = [radius + (end_radius - radius) * x for x in shares]
+    if scroll is not None:
+        gap = _scroll_gap(pts, radii, scroll.pop("stepsPerTurn"))
+        if gap is not None and gap < 0:
+            raise MifOpError("the scroll's turns run into each other by %.4g m: thin the tube (radius, endRadius), take fewer "
+                             "turns, or make start and end farther apart. %s" % (-gap, tail))
+        scroll["gapBetweenTurns"] = None if gap is None else round(gap, 6)
+    if budget is not None:
+        pts, radii, sides, curve = _tube_budget(pts, closed, radii, budget,
+                                                sides if params.get("sides") is not None else None, ends, tail)
     m = len(pts)
     if strand_rows is None:
-        verts, faces, uvs, along = _tube_sweep(pts, closed, radius, sides, uv_scale, ends)
+        verts, faces, uvs, along = _tube_sweep(pts, closed, radii, sides, uv_scale, ends)
     else:
         # MANY STRANDS IN ONE OBJECT (FOUND 2026-11-09: 34 cables made 34 objects): each strand is the path moved by its
         # offset in the path's own frame, turned by twist (turns per metre) along it, swept and joined into one mesh.
@@ -5415,6 +5988,7 @@ def op_build_tube(params):
                                  "scale": round(scale, 6), "boreAxis": st["boreAxis"]})
     out.update({"pathPoints": m, "pathLength": round(along[-1], 6), "closedLoop": closed,
                 "capped": bool(caps and not closed), "ends": ends if not closed else None, "radius": radius,
+                "endRadius": end_radius, "scroll": scroll, "curve": curve,
                 "sides": sides, "smoothPath": smooth_path or None,
                 "strands": len(strand_rows) if strand_rows is not None else None,
                 "strandRadii": sorted({round(r, 6) for r, _o, _a in strand_rows}) if strand_rows else None,
@@ -6657,7 +7231,7 @@ def _plate_chars(text, height, inst, cz, floor_x, out_n, rise, plate_w):
     try:
         dg = bpy.context.evaluated_depsgraph_get()
         dg.update()
-        mesh = bpy.data.meshes.new_from_object(tmp.evaluated_get(dg))
+        mesh = own_layers(bpy.data.meshes.new_from_object(tmp.evaluated_get(dg)))
         try:
             # the font's caps and walls come out unwelded - welded here, so each glyph is closed
             bmc = bmesh.new()
@@ -8308,23 +8882,16 @@ def _prop_shelf(c, W, D, H):
 
 
 def _wood_material(name, color, color2, wear=0.0):
-    """Grain drawn out along the UVs' U, in the board's own meters, between two tones, each board shifted by vertex color R and,
-    at any wear, grayed toward old timber by how much sun vertex color G says it took. Wear 0 has no fading node at all."""
-    from .ops_nature import _math, _mix_color, _noise   # noqa: PLC0415 - ops_nature's node helpers
+    """wood_material's growth rings and pores (ops_wood, each board its own piece of a log: write_grain) between two tones, each
+    board shifted by vertex color R and, at any wear, grayed toward old timber by how much sun vertex color G says it took.
+    Wear 0 has no fading node at all."""
+    from .ops_nature import _math, _mix_color   # noqa: PLC0415 - ops_nature's node helpers
+    from .ops_wood import grain_nodes   # noqa: PLC0415
     mat = bpy.data.materials.new(name)
     mat.use_nodes = True
     nt = mat.node_tree
     bsdf = _find_type(nt.nodes, "BSDF_PRINCIPLED")
-    uv = nt.nodes.new("ShaderNodeUVMap")
-    uv.uv_map = "UVMap"
-    mapping = nt.nodes.new("ShaderNodeMapping")
-    nt.links.new(uv.outputs[0], _sock(mapping.inputs, "Vector"))
-    _sock(mapping.inputs, "Scale").default_value = (1.0, 22.0, 1.0)
-    grain_uv = _sock(mapping.outputs, "Vector")
-    broad = _noise(nt, grain_uv, 3.0, 5.0, 0.6)
-    fine = _noise(nt, grain_uv, 22.0, 4.0, 0.55)
-    grain = _math(nt, "ADD", _math(nt, "MULTIPLY", broad, 0.7), _math(nt, "MULTIPLY", fine, 0.3))
-    grain = _math(nt, "SUBTRACT", _math(nt, "MULTIPLY", grain, 3.2), 1.1, clamp=True)
+    grain, fine, _tone = grain_nodes(nt, 0.006, 0.6)
     col = _mix_color(nt, grain, tuple(color), tuple(color2))
     attr = nt.nodes.new("ShaderNodeVertexColor")
     attr.layer_name = "Col"
@@ -8457,6 +9024,8 @@ def op_build_prop(params):
     if obj is None or obj.type != "MESH":
         return out
     mesh = obj.data
+    from .ops_wood import write_grain   # noqa: PLC0415
+    write_grain(obj, seed)
     mesh.materials.append(_wood_material("M_%s_Wood" % obj.name, color, color2, wear))
     if 1 in c.slots:
         mesh.materials.append(_prop_material("M_%s_Iron" % obj.name, metal, 0.5, 0.85))
@@ -8633,7 +9202,7 @@ def op_kit_preview(params):
             dg = bpy.context.evaluated_depsgraph_get()
             baked = []
             for o in meshes:
-                me = bpy.data.meshes.new_from_object(o.evaluated_get(dg), preserve_all_data_layers=True, depsgraph=dg)
+                me = own_layers(bpy.data.meshes.new_from_object(o.evaluated_get(dg), preserve_all_data_layers=True, depsgraph=dg))
                 me.transform(o.matrix_world)
                 baked.append(me)
             made_meshes += baked
@@ -8765,7 +9334,7 @@ def op_mirror_side(params):
     if coll_name and coll is None:
         raise MifOpError("no collection named %s. %s" % (coll_name, tail))
     vol_src = _mesh_signed_volume(src.data)
-    me = src.data.copy()
+    me = own_layers(src.data.copy())
     me.name = name
     bm = bmesh.new()
     bm.from_mesh(me)
@@ -9110,7 +9679,7 @@ def _bone_hits_render(chunks, arm, rows, rad, lo, hi, out_dir, prefix, res):
 
 # ------------------------------------------------------------------------------------------------------ kit_audit
 _KIT_AUDIT_KEYS = ("objects", "object", "tags", "tagProperty", "tagAttribute", "tagNames", "allow", "ground",
-                   "tileLength", "tileAxis", "report", "tolerance", "coplanar", "planeToleranceCm", "minAreaCm2")
+                   "tileLength", "tileAxis", "report", "tolerance", "coplanar", "planeToleranceCm", "minAreaCm2", "stack")
 _AUDIT_FAIL_VERDICTS = ("INTERSECTING", "A_INSIDE_B", "B_INSIDE_A")
 
 
@@ -9229,6 +9798,11 @@ def op_kit_audit(params):
     required - and every allowed pair is listed with its reason.
     tileLength (with tileAxis X, Y or Z, default X): a copy of every part offset by one tile is audited against the
     piece, so an end piece carried at both ends (doubled: a copy's box equal to a part's, within tolerance) fails.
+    stack (with objects): parts laid over each other - locks of hair, shingles, plates, leaves - bottom to top: true (objects
+    is in that order), a list, or {order, gap (default 0.0005, scene units), maxTilt (degrees, default 30), up [x, y, z]
+    (which way the stack rises; default from the parts)}. The answer's stack lists for each part the least lift along its
+    own normal that clears all below it (offset, tiltDegrees, maxLift, matrix) and counts the edges that pass through
+    another part, now and once lifted. Nothing is moved, and it changes no verdict.
     report: a .json path the whole answer is written to. clean is true only when nothing fails; ok false names the
     failures (with the full answer) so a caller's upload step can refuse the piece.
     """
@@ -9237,6 +9811,9 @@ def op_kit_audit(params):
     tail = "NOTHING was audited."
     names = take(params, "objects", default=None)
     single = take(params, "object", default=None)
+    stack = params.get("stack")
+    if stack is not None and stack is not False and names is None:
+        raise MifOpError("stack needs objects: one mesh's loose parts have no order. %s" % tail)
     if (names is None) == (single is None):
         raise MifOpError("give objects (the piece's parts) or object (one mesh, split by loose parts), not both. %s" % tail)
     tags_in = take(params, "tags", default={}) or {}
@@ -9305,6 +9882,11 @@ def op_kit_audit(params):
                 if t is None:
                     t = o.get(tag_prop) if tag_prop else None
                 parts.append((o, str(t) if isinstance(t, str) and t else o.name))
+        layers = None
+        if stack is not None and stack is not False:
+            stack = stackorder.read(stack, names, tail)
+            bpy.context.view_layer.update()
+            layers = stackorder.measure(stack, bpy.context.evaluated_depsgraph_get())
         if len(parts) < 2:
             raise MifOpError("the piece has %d part(s): an all-pairs audit needs two or more. %s" % (len(parts), tail))
         copies = []
@@ -9420,6 +10002,8 @@ def op_kit_audit(params):
             "allowUnused": [{"tags": list(k), "reason": v} for k, v in sorted(allow.items()) if k not in used_allow],
             "clean": not failing and not same_plane,
         }
+        if layers is not None:
+            out["stack"] = layers
     finally:
         if temps:
             _drop_audit_temps(temps)
@@ -9830,7 +10414,7 @@ def _hs_append(obj, verts, quads):
 
 
 def _hs_snapshot(obj):
-    return {"mesh": obj.data.copy(), "mods": [m.name for m in obj.modifiers]}
+    return {"mesh": own_layers(obj.data.copy()), "mods": [m.name for m in obj.modifiers]}
 
 
 def _hs_restore(obj, snap):

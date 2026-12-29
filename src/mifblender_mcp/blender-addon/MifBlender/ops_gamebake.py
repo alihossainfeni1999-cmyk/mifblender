@@ -20,6 +20,7 @@ import time
 import bpy
 
 from . import childproc
+from .ops_common import own_layers
 from .ops_common import (MifOpError, caller_deadline, caller_gave_up, check_output_path, check_writable_dir, finite_float, get_object,
                          reject_unknown, remove_objects, require_editable, set_data_colorspace, take, take_bool, take_float,
                          take_int)
@@ -124,7 +125,7 @@ def op_bake_vertex_animation(params):
                     me.vertices.foreach_get("normal", b)
                     nrm.append(b.reshape(n, 3))
                 if k == 0:
-                    rest_mesh = bpy.data.meshes.new_from_object(ev, depsgraph=dg)
+                    rest_mesh = own_layers(bpy.data.meshes.new_from_object(ev, depsgraph=dg))
             finally:
                 ev.to_mesh_clear()
     except Exception:
@@ -366,7 +367,10 @@ def op_bake_pivot_painter(params):
 
 # --------------------------------------------------------------------------------------------- hair_to_cards
 
-_HC_KEYS = ("object", "cards", "segments", "width", "taper", "name", "atlas", "iterations")
+_HC_KEYS = ("object", "cards", "segments", "width", "taper", "name", "atlas", "iterations",
+            "armature", "parentBone", "chains", "chainBones", "bonePrefix")
+_HC_CHAINS = 6               # design choice: bone chains made for the cards when none is asked for
+_HC_CHAIN_BONES = 3          # design choice: bones in each chain
 
 
 def _strands(obj):
@@ -393,6 +397,104 @@ def _strands(obj):
     return out
 
 
+def _spread_groups(points, count, rounds=8):
+    """The group of each point: k-means seeded by the farthest-point rule, so the groups spread over the points."""
+    from mathutils import Vector                               # noqa: PLC0415
+    seeds = [points[0]]
+    while len(seeds) < count:
+        seeds.append(max(points, key=lambda r: min((r - s).length for s in seeds)))
+    assign = [0] * len(points)
+    for _it in range(rounds):
+        assign = [min(range(count), key=lambda k: (r - seeds[k]).length) for r in points]
+        for k in range(count):
+            mem = [points[i] for i, a in enumerate(assign) if a == k]
+            if mem:
+                seeds[k] = sum(mem, Vector()) / len(mem)
+    return assign
+
+
+def _chain_weights(t, n):
+    """[(bone index, weight)] at t (0 root, 1 tip) along a chain of n equal bones; index -1 is the parent bone, which
+    holds the root row whole so a card never leaves the scalp. Each pair of bones blends over the joint between them."""
+    c = t * n - 0.5
+    if c <= 0:
+        w = min(1.0, max(0.0, 1.0 + 2.0 * c))
+        return [(-1, 1.0 - w), (0, w)]
+    lo = min(n - 1, int(c))
+    f = 0.0 if lo >= n - 1 else c - lo
+    return [(lo, 1.0 - f), (min(n - 1, lo + 1), f)] if f else [(lo, 1.0)]
+
+
+def _hair_rig_plan(params, tail):
+    """The checked bone-chain request, or None: read before anything is made."""
+    given = [k for k in ("parentBone", "chains", "chainBones", "bonePrefix") if params.get(k) is not None]
+    if params.get("armature") is None:
+        if given:
+            raise MifOpError("%s needs armature (the rig the bones are added to). %s" % (", ".join(given), tail))
+        return None
+    arm = get_object(take(params, "armature", kind=str))
+    if arm.type != "ARMATURE":
+        raise MifOpError("'%s' is a %s, not an ARMATURE. %s" % (arm.name, arm.type, tail))
+    parent = take(params, "parentBone", required=True, kind=str)
+    if parent not in arm.data.bones:
+        raise MifOpError("'%s' has no bone '%s' for the hair to hang from. %s" % (arm.name, parent, tail))
+    chains = take_int(params, "chains", default=_HC_CHAINS)
+    bones = take_int(params, "chainBones", default=_HC_CHAIN_BONES)
+    if chains < 1 or not 1 <= bones <= 16:
+        raise MifOpError("chains is 1 or more and chainBones 1-16. %s" % tail)
+    prefix = take(params, "bonePrefix", default="hair", kind=str)
+    taken = [b.name for b in arm.data.bones if b.name.startswith(prefix + "_")]
+    if taken:
+        raise MifOpError("'%s' already has bones named %s_... (%s) - remove them first or pass another bonePrefix. %s"
+                         % (arm.name, prefix, ", ".join(taken[:4]), tail))
+    return {"arm": arm, "parent": parent, "chains": chains, "bones": bones, "prefix": prefix}
+
+
+def _hair_rig(plan, cards, guides, seg):
+    """Bone chains under the parent bone along the cards' mean curves, and the cards weighted to them."""
+    from .ops_rig import op_add_bones                          # noqa: PLC0415
+    from mathutils import Vector                               # noqa: PLC0415
+    arm, n = plan["arm"], plan["bones"]
+    count = min(plan["chains"], len(guides))
+    group = _spread_groups([g[0] for g in guides], count)
+    inv = arm.matrix_world.inverted()
+    rows, names = [], {}
+    for k in sorted(set(group)):
+        mem = [guides[i] for i, a in enumerate(group) if a == k]
+        mean = [sum((g[i] for g in mem), Vector()) / len(mem) for i in range(seg + 1)]
+        pts = []
+        for j in range(n + 1):
+            at = seg * j / n
+            i = min(seg - 1, int(at))
+            pts.append(inv @ mean[i].lerp(mean[i + 1], at - i))
+        names[k] = []
+        for j in range(n):
+            nm = "%s_%02d_%02d" % (plan["prefix"], len(names), j + 1)
+            rows.append({"name": nm, "head": list(pts[j]), "tail": list(pts[j + 1]),
+                         "parent": names[k][-1] if names[k] else plan["parent"], "connect": bool(names[k])})
+            names[k].append(nm)
+    op_add_bones({"object": arm.name, "bones": rows})
+    weights = {}
+    for c, k in enumerate(group):
+        for i in range(seg + 1):
+            for b, w in _chain_weights(i / seg, n):
+                if w > 0:
+                    base = c * 2 * (seg + 1) + 2 * i
+                    weights.setdefault(plan["parent"] if b < 0 else names[k][b], []).append(([base, base + 1], w))
+    for nm, vs in weights.items():
+        vg = cards.vertex_groups.new(name=nm)
+        for idx, w in vs:
+            vg.add(idx, w, "REPLACE")
+    mod = cards.modifiers.new("Armature", "ARMATURE")
+    mod.object = arm
+    cards.parent = arm
+    cards.matrix_parent_inverse = inv
+    sums = [sum(g.weight for g in v.groups) for v in cards.data.vertices]
+    return {"armature": arm.name, "parentBone": plan["parent"], "chains": len(names), "bonesPerChain": n,
+            "bonesAdded": [r["name"] for r in rows], "cardsPerChain": [group.count(k) for k in sorted(names)],
+            "weightSum": [round(min(sums), 6), round(max(sums), 6)]}
+
+
 def op_hair_to_cards(params):
     """Turn hair - a Curves object (4.2+) or a mesh's hair particles - into game hair cards: strands clumped into N cards by
     their roots, a ribbon per card along its clump's mean strand, tapered toward the tip and turned to face out, each card
@@ -406,6 +508,9 @@ def op_hair_to_cards(params):
       taper (float)       the tip's width as a fraction of the root's (default 0.3)
       atlas ([cols, rows])  the atlas grid (default the smallest square holding every card)
       name (str)          the new mesh object (default <object>_Cards)
+      armature (str), parentBone (str)  hang the cards on bone chains under this bone (the head) so the hair can move:
+      chains (int, default 6), chainBones (int, default 3), bonePrefix (str, default "hair"): bones hair_01_01 ... The
+                          root row stays on parentBone, each joint is blended, and the cards get the Armature modifier
     Reply: cards, triangles, the atlas grid and cell size, strands read. A strand-atlas bake (color, alpha, depth from the
     strands) is not made here - bake_texture onto the cards from the hair does it.
     """
@@ -415,6 +520,7 @@ def op_hair_to_cards(params):
     obj = get_object(take(params, "object", required=True, kind=str))
     if obj.type not in ("CURVES", "MESH"):
         raise MifOpError("'%s' is a %s - give a Curves object or a mesh with hair particles. %s" % (obj.name, obj.type, tail))
+    rig = _hair_rig_plan(params, tail)
     strands = [s for s in _strands(obj) if len(s) >= 2]
     if not strands:
         raise MifOpError("'%s' has no hair strands (no curves, no hair particle system). %s" % (obj.name, tail))
@@ -425,17 +531,7 @@ def op_hair_to_cards(params):
     taper = take_float(params, "taper", default=0.3)
     roots = [s[0] for s in strands]
     centre = sum(roots, Vector()) / len(roots)
-    # k-means on the roots, seeded by the farthest-point rule so the clumps spread over the scalp
-    seeds = [roots[0]]
-    while len(seeds) < n_cards:
-        seeds.append(max(roots, key=lambda r: min((r - s).length for s in seeds)))
-    assign = [0] * len(roots)
-    for _it in range(take_int(params, "iterations", default=8)):
-        assign = [min(range(n_cards), key=lambda k: (r - seeds[k]).length) for r in roots]
-        for k in range(n_cards):
-            mem = [roots[i] for i, a in enumerate(assign) if a == k]
-            if mem:
-                seeds[k] = sum(mem, Vector()) / len(mem)
+    assign = _spread_groups(roots, n_cards, take_int(params, "iterations", default=8))
 
     def resample(s, m):
         L = [0.0]
@@ -458,7 +554,7 @@ def op_hair_to_cards(params):
     else:
         cols = int(math.ceil(math.sqrt(n_cards)))
         rows = int(math.ceil(n_cards / cols))
-    verts, faces, uvs = [], [], []
+    verts, faces, uvs, guides = [], [], [], []
     made = 0
     for k in range(n_cards):
         mem = [strands[i] for i, a in enumerate(assign) if a == k]
@@ -486,6 +582,7 @@ def op_hair_to_cards(params):
         for i in range(seg):
             a = base + 2 * i
             faces.append((a, a + 1, a + 3, a + 2))
+        guides.append(guide)
         made += 1
     card_name = take(params, "name", default="%s_Cards" % obj.name, kind=str)
     me = bpy.data.meshes.new(card_name)
@@ -498,7 +595,12 @@ def op_hair_to_cards(params):
     cards = bpy.data.objects.new(me.name, me)
     for c in obj.users_collection:
         c.objects.link(cards)
-    return {"object": obj.name, "cardsObject": cards.name, "cards": made, "strands": len(strands),
+    try:
+        rigged = _hair_rig(rig, cards, guides, seg) if rig else None
+    except Exception:
+        bpy.data.meshes.remove(me)                              # takes the object with it: no half-rigged cards are left
+        raise
+    return {**({"rig": rigged} if rigged else {}), "object": obj.name, "cardsObject": cards.name, "cards": made, "strands": len(strands),
             "requestedName": card_name, "nameWasSuffixed": cards.name != card_name,
             "triangles": 2 * len(faces), "segments": seg, "atlas": [cols, rows],
             "cellSize": [round(1.0 / cols, 6), round(1.0 / rows, 6)], "taper": taper,
@@ -518,7 +620,8 @@ _BTS_KEYS = ("assignLink", "object", "types", "folder", "pattern", "width", "hei
              "extrusion", "maxRayDistance", "cage", "packOrm", "outOfProcess", "jobId", "greenChannel", "memoryLimitGB",
              "bakedMaterial", "assignBaked", "singleSlot", "computeBackend", "wait", "aoAgainst", "include",
              "pieces", "explode", "match", "fixNormals", "checkIslands", "litAgainst", "coverage", "smoothTarget",
-             "allowOverlap", "series", "objects", "quality", "fromScreen")
+             "allowOverlap", "series", "objects", "quality", "fromScreen", "cancel", "forget", "bakedMaterialMode",
+             "colorTransfer", "colorCleanup")
 _BTS_SUFFIX = {"AO": "AO", "NORMAL": "N", "DIFFUSE": "BC", "BASE_COLOR": "BC", "ROUGHNESS": "R", "METALLIC": "M",
                "EMIT": "E",
                "CURVATURE": "Curv", "ALPHA": "A", "MATERIAL_ID": "ID", "HEIGHT": "H", "POSITION": "Pos",
@@ -572,7 +675,8 @@ for st in sets:
             rows.append({"type": req["type"], "ok": True, "file": r.get("savedTo"), "signature": r.get("savedSignature"),
                          "seconds": round(__import__("time").time() - _t0, 2), "idlePieces": r.get("idlePieces"),
                          "warnings": r.get("warnings"), "islandCoverage": r.get("islandCoverage"),
-                         "normalCheck": r.get("normalCheck"), "blobFix": r.get("blobFix"), "coverage": r.get("coverage")})
+                         "normalCheck": r.get("normalCheck"), "blobFix": r.get("blobFix"), "coverage": r.get("coverage"),
+                         "colorTransfer": r.get("colorTransfer"), "colorCleanup": r.get("colorCleanup")})
         except Exception as exc:
             rows.append({"type": req["type"], "ok": False, "error": str(exc)[:600]})
         if batch:
@@ -647,7 +751,7 @@ def _split_loose(obj, tag):
     """Temporary copies of obj's loose parts, in the scene collection, named tag_NNN."""
     from .ops_common import select_only, selection_restore, selection_snapshot   # noqa: PLC0415
     cp = obj.copy()
-    cp.data = obj.data.copy()
+    cp.data = own_layers(obj.data.copy())
     cp.name = tag
     bpy.context.scene.collection.objects.link(cp)
     snap = selection_snapshot()
@@ -859,7 +963,8 @@ def _bake_set_status(job_id):
                 msg += "; the ORM pack failed: %s" % str((res.get("orm") or {}).get("error") or "no ORM written")[:300]
             # OUT OF MEMORY IS NAMED (1.5.6): the child's own log is read for it, since its error ("Error reading tiles
             # from file") does not say so - with the free memory now and the other heavy Blenders by PID and size.
-            oom = childproc.memory_report(job.get("log"), skip=(os.getpid(), getattr(job["popen"], "pid", None)))
+            oom = childproc.memory_report(job.get("log"), skip=(os.getpid(), getattr(job["popen"], "pid", None)),
+                                          watch=job.get("watch"))
             if oom is not None:
                 out["outOfMemory"] = oom
                 gb = 1024.0 ** 3
@@ -974,7 +1079,14 @@ def op_bake_texture_set(params):
       outOfProcess (bool)          default true: the session is saved as a copy to a temp .blend and a second Blender bakes
                                    it (one of the machine-wide heavy-job slots, under a memory ceiling - memoryLimitGB);
                                    false bakes here, now
+      memoryLimitGB (float)        the job's memory ceiling (0: none; default half of this machine's memory). The start
+                                   estimates the peak from the texels, the maps and the evaluated triangles
+                                   (memoryEstimate in the reply) and refuses a bake that would be stopped by it, naming
+                                   the limit to pass
       jobId (str)                  alone: the job's status - maps done, each file and its pixel signature, the ORM
+      cancel (bool)                with jobId: stop the job's Blender (its own process tree, by pid) and settle the job, so
+                                   open_file no longer waits for it. The maps already written stay. forget (bool) also
+                                   drops an ended job from the list (refused while it runs, unless cancel too)
       bakedMaterial (str)          also make a material of that name with the baked maps wired into its Principled
                                    inputs (BASE_COLOR / DIFFUSE to base color, ROUGHNESS, METALLIC, NORMAL, EMIT, ALPHA;
                                    EMIT's Emission Strength from the sources, bakedMaterial.emission says how) -
@@ -982,8 +1094,15 @@ def op_bake_texture_set(params):
                                    carried as nothing. Out of process it is made by the status call that sees the job
                                    finish, or by the next save of this file once the job has ended (a save_pre
                                    handler); a job never polled or saved leaves none. assignBaked (bool) also puts it on the object;
+                                   (bakedMaterialMode: new, the default, refuses a name already held; replace rewires the
+                                   material holding it to the new files, its slots and other settings kept; suffix takes
+                                   the next free name, <name>_v2 ..., and answers it.)
                                    without it the material gets a fake user (fakeUser in the reply) so a save keeps it. It reads the UV layer the bake
                                    wrote: uvMap in the reply names it when that is not the render-active one.
+      colorTransfer, colorCleanup  the BASE_COLOR map as bake_texture takes them: NEAREST_SURFACE reads the source's color at
+                                   its nearest surface point (layers millimetres apart), colorCleanup {palette | clusters,
+                                   minIslandFaces, mergeClasses, borders} tidies a map of a few flat colors; each map's row
+                                   answers both
       singleSlot (bool)            with assignBaked, default true: the object is left with ONE slot holding the baked
                                    material - every face moved to it, the other slots removed - because the bake already
                                    carries each old slot's look and a game export wants one slot. false keeps every slot
@@ -1028,10 +1147,15 @@ def op_bake_texture_set(params):
     reject_unknown(params, _BTS_KEYS, "bake_texture_set")
     tail = "NOTHING was baked."
     if params.get("jobId") is not None:
-        extra = [k for k in params if k != "jobId"]
+        extra = [k for k in params if k not in ("jobId", "cancel", "forget")]
         if extra:
-            raise MifOpError("jobId asks a job's status and takes nothing else (got %s). %s" % (extra, tail))
-        return _bake_set_status(take(params, "jobId", kind=str))
+            raise MifOpError("jobId asks a job's status and takes only cancel or forget beside it (got %s). %s"
+                             % (extra, tail))
+        jid = take(params, "jobId", kind=str)
+        cancel, forget = take_bool(params, "cancel", default=False), take_bool(params, "forget", default=False)
+        return _end_bake_job(jid, cancel, forget) if cancel or forget else _bake_set_status(jid)
+    if params.get("cancel") is not None or params.get("forget") is not None:
+        raise MifOpError("cancel and forget end one job - pass its jobId. %s" % tail)
     if params.get("quality") is not None:
         return _quality_bake(params)
     if params.get("fromScreen") is not None:
@@ -1161,6 +1285,14 @@ def op_bake_texture_set(params):
     # a one-object AO map takes aoAgainst SCENE too (1.5.6, spec L11244), as bake_texture does
     if params.get("aoAgainst") is not None and "AO" not in types:
         raise MifOpError("aoAgainst chooses what the AO map's rays may hit - pass AO in types. %s" % tail)
+    if "BASE_COLOR" not in types:
+        named = [k for k in ("colorTransfer", "colorCleanup") if params.get(k) is not None]
+        if named:
+            raise MifOpError("%s shape%s the BASE_COLOR map - pass BASE_COLOR in types. %s"
+                             % (" and ".join(named), "s" if len(named) == 1 else "", tail))
+    nearest = str(params.get("colorTransfer") or "RAYS").upper() == "NEAREST_SURFACE"
+    if nearest and not (shared.get("source") or pieces_in or match):
+        raise MifOpError("colorTransfer NEAREST_SURFACE carries a source's color - pass source, pieces or match. %s" % tail)
     lit_types = [t for t in types if t in ("COMBINED", "DIFFUSE", "GLOSSY", "TRANSMISSION", "SHADOW")]
     if params.get("litAgainst") is not None and (not lit_types or not (shared.get("source") or pieces_in or match)):
         raise MifOpError("litAgainst chooses what a lit map's light rays may hit in a high-to-low bake - pass COMBINED, "
@@ -1188,6 +1320,11 @@ def op_bake_texture_set(params):
             p["greenChannel"] = params["greenChannel"]
         if t in ("HEIGHT", "POSITION"):
             p["float"] = True
+        if t == "BASE_COLOR":
+            p.update({k: params[k] for k in ("colorTransfer", "colorCleanup") if params.get(k) is not None})
+            if nearest:                       # the other maps' rays; this one casts none
+                for k in ("extrusion", "maxRayDistance", "cage"):
+                    p.pop(k, None)
         if t == "HEIGHT" and not shared.get("source"):
             raise MifOpError("a HEIGHT map measures a high poly - pass source. %s" % tail)
         entry = {"type": t, "params": p}
@@ -1260,7 +1397,8 @@ def op_bake_texture_set(params):
                 rows.append({"type": b["type"], "ok": True, "file": r.get("savedTo"),
                              "signature": r.get("savedSignature"), "seconds": round(time.time() - t0, 2),
                              "warnings": r.get("warnings"), "islandCoverage": r.get("islandCoverage"),
-                             "normalCheck": r.get("normalCheck"), "blobFix": r.get("blobFix")})
+                             "normalCheck": r.get("normalCheck"), "blobFix": r.get("blobFix"),
+                             "colorTransfer": r.get("colorTransfer"), "colorCleanup": r.get("colorCleanup")})
                 if r.get("coverage"):
                     rows[-1]["coverage"] = r["coverage"]
                 im = bpy.data.images.get(r["image"])
@@ -1296,6 +1434,8 @@ def op_bake_texture_set(params):
     # and a busy refusal left them - one worker retrying every 20 s left 58 folders, and bake_set held 34 GB across
     # sessions. Now the slot comes first (queued for with wait), every refusal after the folder is made removes it, and
     # each start sweeps the folders whose owner Blender has gone.
+    src_in = params.get("source") if match_plan is not None else None
+    mem_est = _memory_guard([bakes], mem_bytes, tail, [src_in] if isinstance(src_in, str) else src_in or [])
     _sweep_bake_set_folders()
     sid, waited, held = _take_slot(obj.name, wait_s, series)
     if sid is None:
@@ -1323,6 +1463,7 @@ def op_bake_texture_set(params):
     try:
         started = _start_bake_job(work, stamp, sid, obj, types, bakes, orm, backend, baked, mem_bytes, waited, tail,
                                   match_plan)
+        started["memoryEstimate"] = mem_est
         if target_shading is not None:
             started["targetShading"] = target_shading
         if size_note:
@@ -1334,6 +1475,76 @@ def op_bake_texture_set(params):
         childproc.release(sid)
         shutil.rmtree(work, ignore_errors=True)
         raise
+
+
+# WHAT A BAKE JOB WILL TAKE (found 2026-12-08: a 4096 bake from 50 sources ran 10 s into an 8 GB limit and was stopped with no
+# map; at 14 GB it peaked at 9.97). Fitted to peakTreeMemoryBytes of real jobs, 5.2.1 on Linux, 2026-12-25, one sample, one map
+# unless said: 256 px 0.40 GB, 1024 0.42, 2048 1.41, 4096 4.81; 5 maps at 2048 1.70, at 4096 5.78; 1024 px from 1.0M
+# triangles 0.91, from 4.0M 1.85 (the same as 20 objects), 5 maps from 4.0M 4.21. Windows counts private commit, which runs
+# higher: the one job measured there needed a quarter more. An estimate, so it stops a job only when it is well past.
+_MEM_BASE, _MEM_TEXEL, _MEM_TEXEL_MAP, _MEM_TRI, _MEM_TRI_MAP = 0.42e9, 280.0, 16.0, 400.0, 155.0
+_MEM_WINDOWS = 1.25
+# Blender 3.6 holds more for the part of the map it bakes at once, 2048 x 2048 at most (3.6.23 on Linux, 2026-12-26: 256 px
+# 0.59 GB, 2048 3.56, 4096 7.32, two maps at 2048 from 1.0M triangles 3.92 to 4.15). 4.2.23 measured as 5.2 does; 4.0 and
+# 4.1 were not measured and are counted as 3.6.
+_MEM_OLD_TILE = 536.0
+
+
+def _evaluated_triangles(names):
+    """The triangles a renderer will hold for these objects: every polygon a fan, modifiers applied, a subdivision at its
+    render levels. A modifier that is on for renders only, other than a subdivision, is not seen here."""
+    dg = bpy.context.evaluated_depsgraph_get()
+    n = 0
+    for name in names:
+        ob = bpy.data.objects.get(name)
+        if ob is not None and ob.type == "MESH":
+            me = ob.evaluated_get(dg).data
+            tris = max(0, len(me.loops) - 2 * len(me.polygons))
+            for mod in ob.modifiers:                                 # a render subdivides by its own levels, not the view's
+                if mod.type in ("SUBSURF", "MULTIRES") and mod.show_render:
+                    seen = mod.levels if mod.show_viewport else 0
+                    tris *= 4 ** max(0, min(mod.render_levels, 12) - seen)
+            n += tris
+    return n
+
+
+def _memory_estimate(sets, extra_sources=()):
+    """{estimatedPeakGB, ...} of one bake job. sets: each object's own list of bakes."""
+    maps = sum(len(bakes) for bakes in sets)
+    texels = max(int(b["params"].get("width") or 512) * int(b["params"].get("height") or 512) for bakes in sets for b in bakes)
+    names = {n for n in extra_sources}
+    for bakes in sets:
+        for b in bakes:
+            for p in [b["params"]] + list(b["params"].get("pieces") or []):
+                src = p.get("source")
+                names |= {p.get("object")} | set([src] if isinstance(src, str) else src or [])
+    tris = _evaluated_triangles(n for n in names if n)
+    peak = (_MEM_BASE + texels * (_MEM_TEXEL + _MEM_TEXEL_MAP * (maps - 1)) + tris * (_MEM_TRI + _MEM_TRI_MAP * (maps - 1)))
+    if bpy.app.version < (4, 2, 0):
+        peak += _MEM_OLD_TILE * min(texels, 2048 * 2048)
+    if os.name == "nt":
+        peak *= _MEM_WINDOWS
+    return {"estimatedPeakGB": round(peak / (1 << 30), 2), "texels": texels, "maps": maps, "triangles": tris}
+
+
+def _memory_guard(sets, mem_bytes, tail, extra_sources=()):
+    """The estimate against the job's ceiling: refused when it is well past (nothing started, the limit to pass named), a
+    warning when it is close."""
+    est = _memory_estimate(sets, extra_sources)
+    limit = childproc.memory_limit_bytes() if mem_bytes is None else mem_bytes
+    est["limitGB"] = round(limit / (1 << 30), 2) if limit else None
+    if not limit:
+        return est
+    need, have = est["estimatedPeakGB"], limit / (1 << 30)
+    ask = max(1, int(-(-need * 1.25 // 1)))
+    if need > 1.15 * have:
+        raise MifOpError("this bake would need about %.1f GB (%d map(s) of %.1f million texels, %.2f million triangles) and its "
+                         "memory limit is %.1f GB, so it would be stopped with nothing finished. Pass memoryLimitGB %d (0 "
+                         "for no limit), or bake fewer maps at a time, a smaller size, or fewer sources. %s"
+                         % (need, est["maps"], est["texels"] / 1e6, est["triangles"] / 1e6, have, ask, tail))
+    if need > 0.8 * have:
+        est["warning"] = "close to the limit of %.1f GB - memoryLimitGB %d leaves room" % (have, max(ask, int(have) + 1))
+    return est
 
 
 def _start_bake_job(work, stamp, sid, obj, types, bakes, orm, backend, baked, mem_bytes, waited, tail, match_plan=None,
@@ -1388,7 +1599,7 @@ def _start_bake_job(work, stamp, sid, obj, types, bakes, orm, backend, baked, me
     log_path = os.path.join(work, "bake.log")
     try:
         log_fh = open(log_path, "wb")
-        popen = subprocess.Popen([exe, "-b", blend, "--factory-startup", "--python", script],
+        popen = subprocess.Popen([exe, *childproc.thread_args(), "-b", blend, "--factory-startup", "--python", script],
                                  **childproc.hidden(dict(stdout=log_fh, stderr=subprocess.STDOUT,
                                                          stdin=subprocess.DEVNULL, cwd=work)))
     except Exception as exc:                                    # noqa: BLE001
@@ -1499,6 +1710,7 @@ def _bake_set_objects(params, tail):
         raise MifOpError("two objects would build one baked material %s - each object keeps its own: put {object} in "
                          "bakedMaterial (e.g. 'M_{object}_Baked'). %s" % (twice, tail))
     first = plans[0]
+    mem_est = _memory_guard([p["bakes"] for p in plans], first["memBytes"], tail)
     _sweep_bake_set_folders()
     label = "%d objects: %s" % (len(plans), ", ".join(p["obj"].name for p in plans[:3]) + (", ..." if len(plans) > 3
                                                                                           else ""))
@@ -1517,6 +1729,7 @@ def _bake_set_objects(params, tail):
     try:
         started = _start_bake_job(work, stamp, sid, first["obj"], None, None, None, first["backend"], None,
                                   first["memBytes"], waited, tail, sets=plans)
+        started["memoryEstimate"] = mem_est
     except BaseException:
         childproc.release(sid)
         shutil.rmtree(work, ignore_errors=True)
@@ -1601,12 +1814,60 @@ def _bake_sets_status(job_id, job, code, res):
             short = [r["object"] for r in rows if not r["complete"]]
             msg = "the bake process ended (exit %s) with %d of %d objects complete%s; not complete: %s" % (
                 code, out["objectsComplete"], len(rows), "" if res.get("done") else " - read the log", ", ".join(short))
-            oom = childproc.memory_report(job.get("log"), skip=(os.getpid(), getattr(job["popen"], "pid", None)))
+            oom = childproc.memory_report(job.get("log"), skip=(os.getpid(), getattr(job["popen"], "pid", None)),
+                                          watch=job.get("watch"))
             if oom is not None:
                 out["outOfMemory"] = oom
                 msg = "OUT OF MEMORY - %s. Bake fewer objects in one job, or smaller maps. " % oom["line"] + msg
             out.update(ok=False, error=msg, incompleteObjects=short)
     return out
+
+
+def job_is_dead(job):
+    """True for a job whose process has ended without finishing any object's set (killed, crashed, failed): nothing is left for
+    it to do in this session. open_file reads this (found 2026-12-08: a killed bake kept refusing every file switch until
+    the serving Blender was restarted)."""
+    code = job["popen"].poll()
+    if code is None:
+        return False
+    try:
+        res = json.load(open(job["out"], encoding="utf-8"))
+    except (OSError, ValueError):
+        return True                                             # it ended and left no result
+    if job.get("sets") is None:
+        return not (res.get("done") and code == 0 and all(r.get("ok") for r in res.get("rows") or []))
+    want = {st["object"]: len(st["types"]) for st in job["sets"]}
+    return not any(len(s.get("rows") or []) == want.get(s.get("object")) and all(r.get("ok") for r in s["rows"])
+                   for s in res.get("sets") or [])
+
+
+def _end_bake_job(job_id, cancel, forget):
+    """bake_texture_set {jobId, cancel / forget}: end the job's own process tree, settle it, and with forget drop it."""
+    job = _JOBS.get(job_id)
+    if job is None:
+        return _bake_set_status(job_id)
+    popen, was_running, pids = job["popen"], job["popen"].poll() is None, []
+    if was_running and not cancel:
+        raise MifOpError("job '%s' is still running (pid %d) - cancel true stops it, or poll it until it ends. NOTHING was "
+                         "changed." % (job_id, popen.pid))
+    if was_running:
+        pids = childproc.kill_tree(popen.pid)
+        try:
+            popen.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            raise MifOpError("job '%s' (pid %d) did not end within 15 s of being stopped - ask again." % (job_id, popen.pid))
+    fh = job.pop("logHandle", None)
+    if fh is not None:
+        fh.close()
+    if job.get("baked") is not None and job.get("bakedResult") is None and (was_running or forget or job_is_dead(job)):
+        job["bakedResult"] = {"built": False, "reason": "the job was cancelled - no material was made" if was_running else
+                              "the job was forgotten before its material was made"}
+    if forget:
+        _JOBS.pop(job_id, None)
+    done = [p for p in job["files"].values() if os.path.isfile(p) and os.path.getmtime(p) >= job["started"]]
+    return {"jobId": job_id, "cancelled": was_running, "stoppedPids": pids, "running": popen.poll() is None,
+            "exitCode": popen.returncode, "forgotten": forget, "filesWritten": sorted(done),
+            "bakedMaterial": job.get("bakedResult"), "knownJobs": sorted(_JOBS)}
 
 
 # THE BAKED MATERIAL IS BUILT BY A POLL, OR BY A SAVE (1.5.6, spec L12944, found 2026-12-05): a job started and never
@@ -1793,6 +2054,9 @@ def _overlap_guard(params, obj, tail):
                        % (ov["shared"], "" if ov["shared"] == 1 else "s", lay, named, more)}
 
 
+_BAKED_MODES = ("new", "replace", "suffix")
+
+
 def _baked_plan(params, obj, types, tail):
     name = take(params, "bakedMaterial", default=None, kind=str)
     assign = take_bool(params, "assignBaked", default=False)
@@ -1811,13 +2075,32 @@ def _baked_plan(params, obj, types, tail):
     if name is None:
         if assign:
             raise MifOpError("assignBaked puts the baked material on the object - pass bakedMaterial too. %s" % tail)
+        if params.get("bakedMaterialMode") is not None:
+            raise MifOpError("bakedMaterialMode says what to do with the name in bakedMaterial - pass that too. %s" % tail)
         return None
     name = name.strip().replace("{object}", obj.name)        # {object}: one name per object in objects [...]
     if not name:
         raise MifOpError("bakedMaterial is the new material's name, got an empty one. %s" % tail)
-    if bpy.data.materials.get(name) is not None:
-        raise MifOpError("a material named '%s' already exists - bakedMaterial makes a new one; pick another name. %s"
+    mode = str(take(params, "bakedMaterialMode", default="new", kind=str)).lower()
+    if mode not in _BAKED_MODES:
+        raise MifOpError("bakedMaterialMode is one of %s, got %r. %s"
+                         % (", ".join(_BAKED_MODES), params.get("bakedMaterialMode"), tail))
+    held, asked = bpy.data.materials.get(name), name
+    if held is not None and mode == "new":
+        raise MifOpError("a material named '%s' already exists - bakedMaterial makes a new one; pick another name, or pass "
+                         "bakedMaterialMode replace (that material reads the new files) or suffix (the next free name). %s"
                          % (name, tail))
+    if held is not None and mode == "suffix":
+        n = 2
+        while bpy.data.materials.get("%s_v%d" % (asked, n)) is not None:
+            n += 1
+        name = "%s_v%d" % (asked, n)
+    if held is not None and mode == "replace":
+        from .ops_material import _principled_of            # noqa: PLC0415
+        if held.library is not None or held.node_tree is None or _principled_of(held) is None:
+            raise MifOpError("bakedMaterialMode replace rewires '%s', which %s. %s"
+                             % (name, "is linked from a library" if held.library is not None else
+                                "has no Principled BSDF to wire the maps into", tail))
     wired = [t for t in types if t in _BAKED_INPUT]
     if not wired:
         raise MifOpError("bakedMaterial wires %s into a material, and types has none of them. %s"
@@ -1827,7 +2110,7 @@ def _baked_plan(params, obj, types, tail):
     # layer came back as stripes on any mesh whose first layer tiles
     baked_on = params.get("uvLayer") or (obj.data.uv_layers.active.name if obj.data.uv_layers.active else None)
     render_on = next((u.name for u in obj.data.uv_layers if u.active_render), None)
-    return {"name": name, "object": obj.name, "assign": assign, "single": single is not False, "green": green,
+    return {"name": name, "mode": mode, "asked": asked, "object": obj.name, "assign": assign, "single": single is not False, "green": green,
             "uvMap": baked_on if baked_on != render_on else None, "link": link,
             # WHICH object, not only its name (audit blender#5): an out-of-process bake assigns on a later poll, and an
             # object made under the same name meanwhile had its slots and face indices overwritten
@@ -1914,8 +2197,21 @@ def _wire_baked_material(plan, files, orm_file=None, reload=False):
     reload (out of process): an image this Blender already holds for a file is reloaded from it first - the child wrote
     the file anew, and the held image still had the previous bake's pixels (audit blender#26)."""
     from .ops_material import op_create_material, op_set_material_texture   # noqa: PLC0415
-    made = op_create_material({"name": plan["name"]})
-    mat = bpy.data.materials.get(made["name"])
+    # A REBAKE KEEPS ITS MATERIAL (bakedMaterialMode replace, found 2026-12-08: every rebake needed a new name and a swap by
+    # hand). The material itself is rewired - its Baked ... nodes take the new files, its other settings and every slot
+    # holding it stay - with a copy kept until all of it is wired, which takes its place if a map fails.
+    old = bpy.data.materials.get(plan["name"]) if plan.get("mode") == "replace" else None
+    backup = old.copy() if old is not None else None
+    if old is not None:
+        mat = old
+        nt = mat.node_tree
+        for n in [n for n in nt.nodes if n.name in ("Baked ORM", "Baked ORM split")
+                  or (n.bl_idname == "ShaderNodeUVMap" and any(lk.to_node.name.startswith("Baked ")
+                                                               for lk in n.outputs[0].links))]:
+            nt.nodes.remove(n)
+    else:
+        made = op_create_material({"name": plan["name"]})
+        mat = bpy.data.materials.get(made["name"])
     wired, skipped = {}, {}
     try:
         for t, fp in files.items():
@@ -1975,10 +2271,22 @@ def _wire_baked_material(plan, files, orm_file=None, reload=False):
             sock.default_value = em["strength"]
             emission_row = {"strength": round(float(sock.default_value), 6), "from": em["from"],
                             "sourceStrengths": em["sourceStrengths"], "linkedStrengths": em["linked"] or None}
-    except (MifOpError, RuntimeError):
-        bpy.data.materials.remove(mat)
-        raise
-    out = {"name": mat.name, "wired": wired, "notWired": skipped or None, "assigned": None, "uvMap": plan.get("uvMap"),
+    except Exception as exc:
+        if backup is not None:
+            name = mat.name
+            mat.user_remap(backup)
+            bpy.data.materials.remove(mat)
+            backup.name = name
+        else:
+            bpy.data.materials.remove(mat)
+        if isinstance(exc, (MifOpError, RuntimeError)):
+            raise
+        raise MifOpError("the baked material could not be wired (%s: %s); it was %s"
+                         % (type(exc).__name__, exc, "put back" if backup is not None else "removed")) from exc
+    if backup is not None:
+        bpy.data.materials.remove(backup)
+    out = {"name": mat.name, "mode": plan.get("mode", "new"), "replaced": old is not None, "requestedName": plan.get("asked"),
+           "wired": wired, "notWired": skipped or None, "assigned": None, "uvMap": plan.get("uvMap"),
            "orm": orm_row, "emission": emission_row}
     if plan["assign"]:
         obj = bpy.data.objects.get(plan["object"])
@@ -3044,6 +3352,10 @@ def op_bake_worn_metal(params):
                 req.update(high)
             r = op_bake_texture(req)
             out["maps"][t] = {"file": r.get("savedTo") or files[t], "warnings": r.get("warnings")}
+            ran = r.get("device") or {}
+            if ran.get("fellBack"):          # what each map really ran on, not what was asked for
+                out["device"].update({k: ran[k] for k in ("bakedOn", "backend", "devices", "note", "failedBackend")
+                                      if k in ran}, fellBack=True)
     finally:
         if added_slot:
             obj.data.materials.pop(index=len(obj.data.materials) - 1)

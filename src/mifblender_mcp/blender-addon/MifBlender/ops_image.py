@@ -307,12 +307,21 @@ def _format_from_path(path):
     return None
 
 
+def _drop_dirs(made):
+    """Take away the folders a failed save made, innermost first; one that is not empty stays."""
+    for d in made:
+        try:
+            os.rmdir(d)
+        except OSError:
+            pass
+
+
 def op_save_image(params):
     """Write an image datablock to disk and, by default, point it at the file - a painted canvas survives a reopen.
 
     params:
       image / name (str)     required
-      filepath (str)         required; '//' is relative to the .blend
+      filepath (str)         required; '//' is relative to the .blend. A folder that is not there is made (folderCreated)
       format (str)           the build's own still formats (PNG, JPEG, OPEN_EXR, TARGA, ...); default from the
                              extension, else PNG
       colorDepth (int)       8 | 16 for PNG (16 needs a float image), 16 | 32 for OPEN_EXR (16, half float, for a float
@@ -419,8 +428,7 @@ def op_save_image(params):
     if before is not None and not overwrite:
         raise MifOpError("'%s' exists and overwrite is false. %s" % (resolved, tail))
     folder = os.path.dirname(resolved)
-    if folder and not os.path.isdir(folder):
-        raise MifOpError("the folder '%s' does not exist. %s" % (folder, tail))
+    made_dirs = []        # the folders this call makes, innermost first: taken away again if the save fails
 
     # A COPY IS NOT A WAY TO SAVE WITHOUT RE-POINTING. Measured 2026-10-04 on 5.2.1: Image.copy() of a generated image
     # ignored the format and wrote a PNG into a .exr path, and a copy of a FILE image had no pixels ("does not have any
@@ -434,6 +442,17 @@ def op_save_image(params):
                          "image here turns it into a file image with no path, and turning it back regenerates it from "
                          "its fill colour (the painting is lost). Save with repoint true. %s"
                          % (bpy.app.version_string, tail))
+    # THE FOLDER IS MADE (found 2026-12-13: a missing one was refused, and every other op that writes a file makes it).
+    # After the last refusal, so a refused call leaves no empty folder; folderCreated names the outermost one made.
+    probe = folder
+    while probe and not os.path.isdir(probe) and os.path.dirname(probe) != probe:
+        made_dirs.append(probe)
+        probe = os.path.dirname(probe)
+    try:
+        os.makedirs(folder, exist_ok=True)
+    except OSError as exc:
+        _drop_dirs(made_dirs)
+        raise MifOpError("the folder '%s' could not be made (%s). %s" % (folder, exc, tail))
     state = (img.filepath_raw, img.file_format, img.source)
     try:
         if route == "save":
@@ -478,6 +497,7 @@ def op_save_image(params):
             img.file_format = state[1]
         except TypeError:
             pass
+        _drop_dirs(made_dirs)
         raise MifOpError("Blender could not write '%s': %s. %s" % (resolved, exc, tail))
     if not all(os.path.isfile(f) for f in files):
         # THE PATH PUT BACK, as the except above does: on the repoint route filepath_raw already pointed at the missing
@@ -491,6 +511,7 @@ def op_save_image(params):
                 pass
             if route != "save" and img.source != state[2]:
                 img.source = state[2]
+        _drop_dirs(made_dirs)
         raise MifOpError("Blender reported the save done and no file is at '%s'. Nothing was written%s."
                          % (next(f for f in files if not os.path.isfile(f)),
                             "; the image's path was put back" if repoint else ""))
@@ -536,6 +557,8 @@ def op_save_image(params):
         "colorSpace": img.colorspace_settings.name,
         "colorSpaceInteropId": colorspace_interop(img.colorspace_settings),
     }
+    if made_dirs:
+        out["folderCreated"] = made_dirs[-1]
     out.update(replaced_fields(before))
     if not repoint:
         out["note"] = "a copy was written; the datablock still reads %s" % (state[0] or "its generated pixels")
@@ -1250,7 +1273,11 @@ def op_create_udim_image(params):
 _PAINT_KEYS = ("image", "material", "input", "object", "uvMap", "layers", "symmetry", "palette", "base")
 _PAINT_LAYER_KEYS = ("fill", "mask", "opacity", "blend", "tiles", "name", "growPx")
 _PAINT_GROW_MAX = 64
-_PAINT_MASK_KINDS = ("faces", "vertexGroup", "uvBox", "strokes", "image")
+_PAINT_MASK_KINDS = ("faces", "vertexGroup", "uvBox", "strokes", "image", "text")
+_PAINT_TEXT_KEYS = {"body", "font", "size", "sizePx", "at", "uvBox", "faces", "up", "offset", "rotation", "align", "spacing",
+                    "wordSpacing", "lineSpacing", "weight", "margin", "wear", "wearSizePx", "seed"}
+_PAINT_TEXT_SUPER = 8               # samples per texel and axis, for the letters' edges (a design choice)
+_PAINT_TEXT_MIN_PX = 7              # below this many texels per em-height the letters are not readable (a design choice)
 _PAINT_BLENDS = ("MIX", "MULTIPLY", "ADD", "ERASE_ALPHA")
 _PAINT_NOTES = {
     "brush": "a stroke is a layer's mask: mask {strokes: [{points [[u, v], ...], radiusPx, strength, falloff}]}",
@@ -1392,7 +1419,225 @@ def _paint_parse_layer(i, lay, ctx, tail):
     return out
 
 
+def _paint_parse_text(where, val, ctx, tail):
+    """mask.text checked: {body, font, where it goes (at | uvBox | faces), how big (sizePx | size), and its look}."""
+    from .ops_create import _resolve_font   # noqa: PLC0415 - the one check of a font path
+    w = where + ".mask.text"
+    if not isinstance(val, dict) or not isinstance(val.get("body"), str) or not val["body"].strip():
+        raise MifOpError("%s takes {body: the text, ...}, got %r. %s" % (w, val, tail))
+    unknown = sorted(set(val) - _PAINT_TEXT_KEYS)
+    if unknown:
+        raise MifOpError("%s has no %s - its keys are %s. %s" % (w, ", ".join(unknown), ", ".join(sorted(_PAINT_TEXT_KEYS)),
+                                                                 tail))
+
+    def num(key, default, lo, hi):
+        v = val.get(key)
+        if v is None:
+            return default
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not lo <= float(v) <= hi:
+            raise MifOpError("%s.%s takes %g-%g, got %r. %s" % (w, key, lo, hi, v, tail))
+        return float(v)
+
+    def vec(key, n):
+        v = val[key]
+        if not isinstance(v, (list, tuple)) or len(v) != n or any(isinstance(c, bool) for c in v):
+            raise MifOpError("%s.%s takes %d numbers, got %r. %s" % (w, key, n, v, tail))
+        return finite_floats(list(v), "%s.%s" % (w, key))
+    places = [k for k in ("at", "uvBox", "faces") if val.get(k) is not None]
+    if len(places) != 1:
+        raise MifOpError("%s goes to exactly one of at [u, v], uvBox [u0, v0, u1, v1] or faces [i] (the UV area of those "
+                         "faces, upright on the object), got %s. %s" % (w, " and ".join(places) or "none", tail))
+    place = places[0]
+    out = {"body": val["body"], "place": place, "spacing": num("spacing", 1.0, 0.1, 10.0),
+           "wordSpacing": num("wordSpacing", 1.0, 0.1, 10.0), "lineSpacing": num("lineSpacing", 1.0, 0.1, 10.0),
+           "rotation": num("rotation", 0.0, -360.0, 360.0), "weight": num("weight", 0.0, -0.1, 0.1),
+           "margin": num("margin", 0.1, 0.0, 0.45), "wear": num("wear", 0.0, 0.0, 0.95),
+           "wearSizePx": num("wearSizePx", None, 0.5, 4096.0), "seed": int(num("seed", 0, 0, 2 ** 31 - 1))}
+    out["align"] = str(val.get("align", "CENTER")).upper()
+    if out["align"] not in ("LEFT", "CENTER", "RIGHT"):
+        raise MifOpError("%s.align takes LEFT, CENTER or RIGHT, got %r. %s" % (w, val["align"], tail))
+    if val.get("size") is not None and (place != "faces" or val.get("sizePx") is not None):
+        raise MifOpError("%s.size is the text size (one em) in scene units and goes with faces, alone; at and uvBox take "
+                         "sizePx. %s" % (w, tail))
+    if place == "at" and val.get("sizePx") is None:
+        raise MifOpError("%s.at needs sizePx, the text size (one em) in texels. %s" % (w, tail))
+    out["size"], out["sizePx"] = num("size", None, 1e-6, 1e6), num("sizePx", None, 1.0, 16384.0)
+    for key in ("up", "offset"):
+        if val.get(key) is not None and place != "faces":
+            raise MifOpError("%s.%s goes with faces. %s" % (w, key, tail))
+    if place == "faces":
+        out["faces"] = _paint_parse_mask(where, "faces", val["faces"], ctx, tail)
+        out["up"] = vec("up", 3) if val.get("up") is not None else None
+        out["offset"] = vec("offset", 2) if val.get("offset") is not None else [0.0, 0.0]
+    elif place == "uvBox":
+        out["uvBox"] = _paint_parse_mask(where, "uvBox", val["uvBox"], ctx, tail)
+    else:
+        out["at"] = vec("at", 2)
+    fonts = set(bpy.data.fonts)
+    font = _resolve_font({"font": val.get("font")}, "paint_texture")
+    out["font"] = font.filepath if font is not None else None
+    if font is not None and font not in fonts and not font.users:
+        bpy.data.fonts.remove(font)
+    return out
+
+
+def _paint_face_plane(np, obj, uv_name, faces, up, where, tail):
+    """The faces as a flat label: (affine 2x3 from plane coordinates - x right, y up, scene units, origin at the middle of
+    the faces - to UV, the plane box's half width and half height, the largest UV error of the fit)."""
+    from mathutils import Vector   # noqa: PLC0415
+    me, mw = obj.data, obj.matrix_world
+    uvl = me.uv_layers[uv_name].data
+    pts, uvs = [], []
+    n = Vector((0.0, 0.0, 0.0))
+    for fi in faces:
+        poly = me.polygons[fi]
+        cos = [mw @ me.vertices[v].co for v in poly.vertices]
+        for k in range(1, len(cos) - 1):
+            n += (cos[k] - cos[0]).cross(cos[k + 1] - cos[0])
+        pts += cos
+        uvs += [tuple(uvl[li].uv) for li in poly.loop_indices]
+    if mw.to_3x3().determinant() < 0:
+        n.negate()
+    if n.length < 1e-18:
+        raise MifOpError("%s.mask.text.faces have no area or no one direction to read the text from. %s" % (where, tail))
+    n.normalize()
+    ups = [Vector(up)] if up is not None else [Vector((0, 0, 1)), Vector((0, 1, 0))]     # lying flat: world Y is up
+    u = next((c - n * c.dot(n) for c in ups if (c - n * c.dot(n)).length > 0.1 * max(c.length, 1e-12)), None)
+    if u is None:
+        raise MifOpError("%s.mask.text.up %r points straight out of the faces - give a direction along them. %s"
+                         % (where, up, tail))
+    u.normalize()
+    r = u.cross(n)
+    xy = np.array([[p.dot(r), p.dot(u)] for p in pts])
+    lo, hi = xy.min(axis=0), xy.max(axis=0)
+    mid = (lo + hi) / 2.0
+    xy -= mid
+    uv = np.array(uvs)
+    sol, _res, rank, _sv = np.linalg.lstsq(np.hstack([xy, np.ones((len(xy), 1))]), uv, rcond=None)
+    if rank < 3 or abs(np.linalg.det(sol[:2])) < 1e-18:
+        raise MifOpError("%s.mask.text.faces have no UV area in '%s' to print on. %s" % (where, uv_name, tail))
+    err = float(np.abs(np.hstack([xy, np.ones((len(xy), 1))]) @ sol - uv).max())
+    return sol.T, (hi - lo) / 2.0, err
+
+
+def _paint_wear(np, m, share, size, seed):
+    """`share` of the mask's paint taken away in soft-edged patches about `size` texels across (value noise, two octaves,
+    cut at the level that removes that share); returns the worn mask."""
+    rng = np.random.default_rng(seed)
+    h, w = m.shape
+    noise = np.zeros((h, w))
+    for k, amp in ((1.0, 1.0), (0.4, 0.5)):
+        step = max(1.0, size * k)
+        gh, gw = int(h / step) + 3, int(w / step) + 3
+        g = rng.random((gh, gw))
+        y, x = np.arange(h) / step, np.arange(w) / step
+        yi, xi = y.astype(int), x.astype(int)
+        fy, fx = y - yi, x - xi
+        fy, fx = (fy * fy * (3 - 2 * fy))[:, None], (fx * fx * (3 - 2 * fx))[None, :]
+        noise += amp * ((g[yi][:, xi] * (1 - fx) + g[yi][:, xi + 1] * fx) * (1 - fy)
+                        + (g[yi + 1][:, xi] * (1 - fx) + g[yi + 1][:, xi + 1] * fx) * fy)
+    inside = m > 0.5
+    if not inside.any():
+        return m
+    # the cut with a soft edge removes about as much on each side of it, so the share holds; one correction pass makes
+    # sure of it on small text
+    soft = 0.5 * float(noise[inside].std())
+    lo, hi = float(noise.min()) - soft, float(noise.max()) + soft
+    total = float(m.sum())
+    for _ in range(24):
+        cut = (lo + hi) / 2.0
+        keep = np.clip((noise - cut) / max(soft, 1e-9) + 0.5, 0.0, 1.0)
+        if 1.0 - float((m * keep).sum()) / total < share:
+            lo = cut
+        else:
+            hi = cut
+    return (m * keep).astype(np.float32)
+
+
+def _paint_text(np, w, h, txt, obj, uv_name, where, tail):
+    """(mask, reply row) of a text: the glyphs' triangles placed in the image and sampled 8 x 8 times a texel, so the
+    letters' edges are smooth at any size. FOUND 2026-12-13: with no typed text in a texture, labels were drawn from a
+    4 x 7 bitmap font by hand and read as 8-bit lettering."""
+    tris, font_name, font_file = _text_tris(txt["body"], txt["font"], tail, txt["spacing"], txt["wordSpacing"],
+                                            txt["lineSpacing"], txt["align"], txt["weight"])
+    p = np.array(tris, dtype=np.float64)                              # [n, 3, 2] in em
+    ang = np.deg2rad(txt["rotation"])
+    rot = np.array([[np.cos(ang), np.sin(ang)], [-np.sin(ang), np.cos(ang)]])     # row vectors, counterclockwise
+    lo, hi = p.reshape(-1, 2).min(axis=0), p.reshape(-1, 2).max(axis=0)
+    p = (p - (lo + hi) / 2.0) @ rot                                   # about the middle of its own box
+    half = np.abs(p.reshape(-1, 2)).max(axis=0)
+    row = {"font": font_name, "fontFile": font_file, "body": txt["body"]}
+    size_uv = np.array([w, h], dtype=np.float64)
+    clip = None
+    if txt["place"] == "faces":
+        aff, room, err = _paint_face_plane(np, obj, uv_name, txt["faces"], txt["up"], where, tail)
+        # texels per scene unit, the mean of the two axes
+        dens = float(np.sqrt(abs(np.linalg.det(aff[:, :2] * size_uv[:, None]))))
+        fit = float(((1.0 - txt["margin"]) * room / np.maximum(half, 1e-12)).min())
+        size = txt["size"] if txt["size"] is not None else txt["sizePx"] / dens if txt["sizePx"] is not None else fit
+        xy = p * size + np.array(txt["offset"])
+        uvs = xy @ aff[:, :2].T + aff[:, 2]
+        px_em = size * dens
+        row.update(size=round(size, 6), texelsPerUnit=round(dens, 3), fitsAt=round(fit, 6), uvFitError=round(err, 6),
+                   textSize=[round(float(2 * half[0] * size), 6), round(float(2 * half[1] * size), 6)])
+        tr, vids = _paint_tris(np, obj, uv_name, txt["faces"], None)
+        clip = _paint_raster(np, w, h, tr, np.ones(vids.shape, dtype=np.float32)) > 0
+        if tr.size and (np.floor(tr.min()) < 0 or tr.max() > 1.0 + 1e-6):
+            raise MifOpError("%s.mask.text.faces have UVs outside the 0-1 square, where a text has no one place in the image. "
+                             "%s" % (where, tail))
+    else:
+        if txt["place"] == "uvBox":
+            b = txt["uvBox"]
+            mid = np.array([(b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0]) * size_uv
+            room = np.array([(b[2] - b[0]) / 2.0, (b[3] - b[1]) / 2.0]) * size_uv
+            fit = float(((1.0 - txt["margin"]) * room / np.maximum(half, 1e-12)).min())
+            px_em = txt["sizePx"] if txt["sizePx"] is not None else fit
+            row["fitsAtPx"] = round(fit, 3)
+        else:
+            mid, px_em = np.array(txt["at"]) * size_uv, txt["sizePx"]
+        uvs = (p * px_em + mid) / size_uv
+    row["sizePx"] = round(float(px_em), 3)
+    # the texels the letters touch, and only those, at the supersampled size
+    tp = uvs * size_uv
+    x0, y0 = np.floor(tp.reshape(-1, 2).min(axis=0)).astype(int) - 1
+    x1, y1 = np.ceil(tp.reshape(-1, 2).max(axis=0)).astype(int) + 1
+    cx0, cy0, cx1, cy1 = max(0, x0), max(0, y0), min(w, x1), min(h, y1)
+    m = np.zeros((h, w), dtype=np.float32)
+    if cx1 <= cx0 or cy1 <= cy0:
+        raise MifOpError("%s.mask.text lies wholly outside the image (texels %d-%d, %d-%d of %dx%d). %s"
+                         % (where, x0, x1, y0, y1, w, h, tail))
+    rw, rh = x1 - x0, y1 - y0
+    ss = _PAINT_TEXT_SUPER if rw * rh <= 2 ** 20 else 4
+    if rw * rh * ss * ss > 2 ** 28:
+        raise MifOpError("%s.mask.text would cover %d x %d texels - make it smaller. %s" % (where, rw, rh, tail))
+    local = (tp - [x0, y0]) / [rw, rh]
+    big = _paint_raster(np, rw * ss, rh * ss, local, np.ones((len(tris), 3), dtype=np.float32))
+    cov = big.reshape(rh, ss, rw, ss).mean(axis=(1, 3)).astype(np.float32)
+    drawn = float(cov.sum())
+    m[cy0:cy1, cx0:cx1] = cov[cy0 - y0:cy1 - y0, cx0 - x0:cx1 - x0]
+    if clip is not None:
+        m *= clip
+    lost = 1.0 - float(m.sum()) / drawn if drawn > 0 else 0.0
+    if txt["wear"] > 0:
+        before = float(m.sum())
+        m = _paint_wear(np, m, txt["wear"], txt["wearSizePx"] or max(2.0, 0.04 * px_em), txt["seed"])
+        row["wornShare"] = round(1.0 - float(m.sum()) / before, 4) if before else 0.0
+    row.update(texels=[int(x0) + 1, int(y0) + 1, int(x1) - 1, int(y1) - 1], cutOffShare=round(lost, 4),
+               edgeTexels=int(((m > 0.02) & (m < 0.98)).sum()), solidTexels=int((m >= 0.98).sum()), samplesPerTexel=ss * ss)
+    notes = []
+    if lost > 0.001:
+        notes.append("%.1f%% of the letters fall outside %s - a smaller size, or another place"
+                     % (100 * lost, "the faces" if clip is not None else "the image"))
+    if px_em < _PAINT_TEXT_MIN_PX:
+        notes.append("the text is %.1f texels high per em, too few to read - a larger size or a larger image" % px_em)
+    if notes:
+        row["warnings"] = notes
+    return m, row
+
+
 def _paint_parse_mask(where, kind, val, ctx, tail):
+    if kind == "text":
+        return _paint_parse_text(where, val, ctx, tail)
     if kind in ("faces", "vertexGroup"):
         obj = ctx.get("object")
         if obj is None:
@@ -1577,12 +1822,20 @@ def op_paint_texture(params):
                                        axis; strokes and uvBox mirror across the middle of the UV tile (a symmetric
                                        unwrap)
       layers [{fill {color | image}, mask {faces [i] | 'all' | vertexGroup | uvBox [u0, v0, u1, v1] |
-              strokes [{points [[u, v]], radiusPx 4, strength 1, falloff SMOOTH|LINEAR|CONSTANT}] | image},
+              strokes [{points [[u, v]], radiusPx 4, strength 1, falloff SMOOTH|LINEAR|CONSTANT}] | image | text {...}},
               opacity 0-1, blend MIX|MULTIPLY|ADD|ERASE_ALPHA, tiles [1001], growPx, name}]   bottom first; no mask paints the
                                        whole image; a vertexGroup mask is the weight; tiles keeps a mesh mask to faces
                                        whose UVs sit in those tiles; growPx (0-64) dilates the layer's mask that
                                        many pixels (a disc) before compositing - small faces fully covered, nothing
                                        painted further out than that; the row says grownPx
+    mask text draws lettering (a label, a sign, print on a package), anti-aliased: {body (line breaks kept), font (a .ttf /
+      .otf path; default Blender's own), and one place: at [u, v] the middle of the text, with sizePx; uvBox [u0, v0, u1, v1]
+      fitted into it; faces [i] on object, printed on those faces, upright by the world (up [x, y, z] turns it) and never
+      mirrored whatever their UVs do, fitted or at size (one em, scene units), offset [right, up]. margin (0.1) is the
+      empty share round a fitted text; rotation in degrees counterclockwise; align LEFT|CENTER|RIGHT; spacing, wordSpacing,
+      lineSpacing (1); weight (-0.1 to 0.1 em) thickens or thins the strokes; wear (0-0.95) takes that share of the paint
+      away in patches of wearSizePx (0.04 em), by seed}. The row's text says the size in texels, edgeTexels (partly covered) and
+      cutOffShare. symmetry leaves a text alone.
     Colours are written as the image stores them: for an 8-bit sRGB image, the value a colour picker shows. A tiled
     image is refused (Python reaches its first tile only). The image is painted in memory; save_image writes it.
     """
@@ -1640,7 +1893,7 @@ def op_paint_texture(params):
     clamp = not img.is_float
     rows = []
     for lay in parsed:
-        mirrored = 0
+        mirrored, text_row = 0, None
         if lay["mask"] is None:
             m = np.ones((h, w), dtype=np.float32)
         else:
@@ -1672,6 +1925,8 @@ def op_paint_texture(params):
                     m = np.maximum(m, np.outer((ys >= b[1]) & (ys <= b[3]), (xs >= b[0]) & (xs <= b[2])))
             elif kind == "strokes":
                 m = _paint_strokes(np, w, h, val, bool(sym))
+            elif kind == "text":
+                m, text_row = _paint_text(np, w, h, val, obj, uv_name, "layers[%d]" % len(rows), tail)
             else:
                 mp = _pixels_of(np, val)
                 m = (0.2126 * mp[..., 0] + 0.7152 * mp[..., 1] + 0.0722 * mp[..., 2]).astype(np.float32)
@@ -1700,7 +1955,7 @@ def op_paint_texture(params):
         rows.append({"name": lay["name"], "blend": blend, "opacity": lay["opacity"],
                      "mask": lay["mask"][0] if lay["mask"] else None, "coveragePx": covered,
                      "coverageShare": round(covered / float(w * h), 6), "meanStrength": round(float(m.mean()), 6),
-                     "mirroredFaces": mirrored, "tiles": lay.get("tiles"),
+                     "mirroredFaces": mirrored, "tiles": lay.get("tiles"), **({"text": text_row} if text_row else {}),
                      **({"growPx": lay["growPx"], "grownPx": grown} if lay.get("growPx") else {})})
     img.pixels.foreach_set(canvas.ravel())
     img.update()
@@ -2412,6 +2667,51 @@ def _nozzle_paint(np, nzp, layers):
     return maps, out
 
 
+def _text_tris(body, font_path, tail, spacing=1.0, word_spacing=1.0, line_spacing=1.0, align="CENTER", weight=0.0):
+    """(triangles [((x, y) x 3)], font name, font file) of a text's filled glyphs at size 1 (one em), first baseline on
+    y 0: a temporary text object, evaluated (its fill is triangles), everything it made removed again."""
+    fonts0 = set(bpy.data.fonts)
+    cu = bpy.data.curves.new("_mif_text_tris", "FONT")
+    ob = None
+    tris = []
+    try:
+        if font_path is not None:
+            try:
+                cu.font = bpy.data.fonts.load(bpy.path.abspath(str(font_path)), check_existing=True)
+            except (RuntimeError, OSError) as exc:
+                raise MifOpError("font '%s' did not load: %s. %s" % (font_path, exc, tail))
+        cu.body = body
+        cu.align_x = align
+        cu.space_character, cu.space_word, cu.space_line = spacing, word_spacing, line_spacing
+        cu.offset = weight
+        ob = bpy.data.objects.new("_mif_text_tris", cu)
+        bpy.context.scene.collection.objects.link(ob)
+        dg = bpy.context.evaluated_depsgraph_get()
+        ev = ob.evaluated_get(dg)
+        me = ev.to_mesh()
+        try:
+            co = [(v.co.x, v.co.y) for v in me.vertices]
+            for p in me.polygons:
+                vs = list(p.vertices)
+                for k in range(1, len(vs) - 1):
+                    tris.append((co[vs[0]], co[vs[k]], co[vs[k + 1]]))
+        finally:
+            ev.to_mesh_clear()
+        font_name = cu.font.name if cu.font else None
+        font_file = cu.font.filepath if cu.font else None
+    finally:
+        if ob is not None:
+            remove_objects([ob])
+        bpy.data.curves.remove(cu)
+        for f in set(bpy.data.fonts) - fonts0:
+            if not f.users:
+                bpy.data.fonts.remove(f)
+    if not tris:
+        raise MifOpError("the text %r has no filled glyphs in font %s (only spaces, or glyphs the font lacks). %s"
+                         % (body, font_name, tail))
+    return tris, font_name, font_file
+
+
 def op_spray_text_art(params):
     """Text in a font -> a spray-paint colour texture and a reveal map with the outline, fill and highlight passes
     trailing a nozzle, and the first reveal at which the paint covers a readable area.
@@ -2638,45 +2938,7 @@ def op_spray_text_art(params):
     base = str(take(params, "name", default="SprayText", kind=str))
 
     import numpy as np   # noqa: PLC0415 - after every refusal
-    # ---- the glyphs: a temporary text object, evaluated (its fill is triangles), everything it made removed
-    fonts0 = set(bpy.data.fonts)
-    cu = bpy.data.curves.new("_mif_spray_text", "FONT")
-    ob = None
-    tris = []
-    font_name = font_file = None
-    try:
-        if font_path is not None:
-            try:
-                cu.font = bpy.data.fonts.load(bpy.path.abspath(str(font_path)), check_existing=True)
-            except (RuntimeError, OSError) as exc:
-                raise MifOpError("font '%s' did not load: %s. %s" % (font_path, exc, tail))
-        cu.body = text
-        cu.align_x = "CENTER"
-        ob = bpy.data.objects.new("_mif_spray_text", cu)
-        bpy.context.scene.collection.objects.link(ob)
-        dg = bpy.context.evaluated_depsgraph_get()
-        ev = ob.evaluated_get(dg)
-        me = ev.to_mesh()
-        try:
-            co = [(v.co.x, v.co.y) for v in me.vertices]
-            for p in me.polygons:
-                vs = list(p.vertices)
-                for k in range(1, len(vs) - 1):
-                    tris.append((co[vs[0]], co[vs[k]], co[vs[k + 1]]))
-        finally:
-            ev.to_mesh_clear()
-        font_name = cu.font.name if cu.font else None
-        font_file = cu.font.filepath if cu.font else None
-    finally:
-        if ob is not None:
-            remove_objects([ob])
-        bpy.data.curves.remove(cu)
-        for f in set(bpy.data.fonts) - fonts0:
-            if not f.users:
-                bpy.data.fonts.remove(f)
-    if not tris:
-        raise MifOpError("the text %r has no filled glyphs in font %s (only spaces, or glyphs the font lacks). %s"
-                         % (text, font_name, tail))
+    tris, font_name, font_file = _text_tris(text, font_path, tail)
     xs = [p[0] for t in tris for p in t]
     ys = [p[1] for t in tris for p in t]
     bx0, bx1, by0, by1 = min(xs), max(xs), min(ys), max(ys)
@@ -3686,12 +3948,14 @@ def _read_pixels_of(ref, tail):
 # (cavity from AO, edge from curvature, height from position, value noise in UV space, any image) and what it does
 # where the mask is - a blend into the base color, a roughness and a metallic it pulls toward - written to new files
 # under the bake's own names, and measured: the base color's luminance detail at three scales before and after.
-_CM_KEYS = {"object", "folder", "pattern", "maps", "layers", "outFolder", "overwrite", "seed", "format", "quality"}
+_CM_KEYS = {"object", "folder", "pattern", "maps", "layers", "outFolder", "overwrite", "seed", "format", "quality",
+            "positionBounds"}
 _CM_MAPS = {"baseColor": "BC", "roughness": "R", "metallic": "M", "ao": "AO", "curvature": "Curv", "position": "Pos"}
-_CM_TYPES = ("cavity", "edge", "height", "noise", "image", "islandedge")
+_CM_TYPES = ("cavity", "edge", "height", "noise", "image", "islandedge", "radial")
 _CM_BLENDS = ("multiply", "mix", "overlay", "screen", "add")
 _CM_LAYER_KEYS = {"type", "blend", "amount", "color", "roughness", "metallic", "scale", "octaves", "power", "levels",
-                  "invert", "image", "axis", "gain", "seed", "widthPx", "falloffPx", "saveMask"}
+                  "invert", "image", "axis", "gain", "seed", "widthPx", "falloffPx", "saveMask", "center",
+                  "innerRadius", "outerRadius"}
 # AN ISLAND'S OUTLINE (1.5.6, spec L14011, FOUND 2026-12-10 texturing a glowing-edged accessory): every outline followed
 # an island border, and "texels within N px of their island's edge, with a falloff" was a local distance transform on an
 # exported UV layout. islandEdge measures each covered texel's distance to its island's border - the UV seams and open
@@ -3794,7 +4058,7 @@ def _cm_layer_plan(raw, k, tail):
     if t not in _CM_TYPES:
         raise MifOpError("layers[%d].type is one of %s, got %r. %s" % (k, ", ".join(_CM_TYPES), raw.get("type"), tail))
     dflt_blend = {"cavity": "multiply", "edge": "screen", "height": "multiply", "noise": "overlay", "image": "mix",
-                  "islandedge": "screen"}[t]
+                  "islandedge": "screen", "radial": "multiply"}[t]
     blend = str(raw.get("blend", dflt_blend)).lower()
     if blend not in _CM_BLENDS:
         raise MifOpError("layers[%d].blend is one of %s, got %r. %s" % (k, ", ".join(_CM_BLENDS), raw.get("blend"), tail))
@@ -3831,6 +4095,23 @@ def _cm_layer_plan(raw, k, tail):
     if t != "islandedge" and any(raw.get(key) is not None for key in ("widthPx", "falloffPx", "saveMask")):
         raise MifOpError("layers[%d]: widthPx, falloffPx and saveMask belong to type islandEdge, not %s. %s"
                          % (k, t, tail))
+    center = None
+    if t == "radial":
+        # DISTANCE FROM A POINT OR AN AXIS (found 2026-12-08: dust round a hub, wear round a hole - height reads one axis
+        # only, so such a mask was painted outside)
+        center = raw.get("center")
+        if not isinstance(center, (list, tuple)) or len(center) != 3:
+            raise MifOpError("layers[%d] type radial needs center [x, y, z] in the scene, got %r. %s" % (k, center, tail))
+        center = finite_floats(list(center), "layers[%d].center" % k)
+        if raw.get("outerRadius") is None:
+            raise MifOpError("layers[%d] type radial needs outerRadius (scene units, where the mask reaches 0). %s"
+                             % (k, tail))
+        axis = str(raw["axis"]).lower() if raw.get("axis") is not None else None
+    elif any(raw.get(key) is not None for key in ("center", "innerRadius", "outerRadius")):
+        raise MifOpError("layers[%d]: center, innerRadius and outerRadius belong to type radial, not %s. %s" % (k, t, tail))
+    r_in, r_out = unit("innerRadius", 0.0, 0.0, 1e9), unit("outerRadius", 1.0, 0.0, 1e9)
+    if t == "radial" and not r_in < r_out:
+        raise MifOpError("layers[%d] radial innerRadius (%g) must be under outerRadius (%g). %s" % (k, r_in, r_out, tail))
     width_px, falloff_px = unit("widthPx", 4.0, 0.0, 128.0), unit("falloffPx", 0.0, 0.0, 64.0)
     if t == "islandedge" and width_px == 0.0 and falloff_px == 0.0:
         raise MifOpError("layers[%d] islandEdge with widthPx 0 and falloffPx 0 marks nothing - give the core a width, a "
@@ -3840,6 +4121,7 @@ def _cm_layer_plan(raw, k, tail):
             "roughness": unit("roughness", None), "metallic": unit("metallic", None),
             "scale": unit("scale", 8.0, 0.5, 4096.0), "octaves": octaves, "power": unit("power", 1.3, 0.05, 20.0),
             "gain": unit("gain", 8.0, 0.1, 1000.0), "levels": lv, "invert": bool(raw.get("invert", False)),
+            "center": center, "innerRadius": r_in, "outerRadius": r_out,
             "image": raw.get("image"), "axis": axis, "seed": unit("seed", float(k), -1e6, 1e6)}
 
 
@@ -3928,6 +4210,23 @@ def _cm_path(val, base):
     return os.path.abspath(bpy.path.abspath(val))
 
 
+def _cm_position_box(raw, obj_name, tail):
+    """((min), (size)) a POSITION map was baked in: positionBounds {min, size}, as the bake answered it, or the object's world
+    box now, which is what a bake of that object alone used."""
+    if raw is not None:
+        if not isinstance(raw, dict) or not {"min", "size"} <= set(raw) <= {"min", "size", "encoding"} \
+                or any(not isinstance(raw[k], (list, tuple)) or len(raw[k]) != 3 for k in ("min", "size")):
+            raise MifOpError("positionBounds is {min [x, y, z], size [x, y, z]} - what bake_texture POSITION answers, got %r. "
+                             "%s" % (raw, tail))
+        return finite_floats(list(raw["min"]), "positionBounds.min"), finite_floats(list(raw["size"]), "positionBounds.size")
+    ob = bpy.data.objects.get(obj_name) if obj_name else None
+    if ob is None or ob.type != "MESH":
+        raise MifOpError("a radial layer needs the box the position map was baked in: pass object (its world box), or "
+                         "positionBounds {min, size} from the POSITION bake's reply. %s" % tail)
+    from .ops_material import _world_box                              # noqa: PLC0415 - the box the bake itself uses
+    return _world_box([ob])
+
+
 def op_compose_maps(params):
     """Composite masks and noise onto a baked texture set: base color, roughness and metallic, layer by layer.
 
@@ -3943,11 +4242,15 @@ def op_compose_maps(params):
                seed) | image (a file's red) | islandEdge (1.5.6: 1 within widthPx (4) of the texel's UV-island border,
                then exp(-(d - widthPx) / falloffPx) (falloffPx 0: a hard edge); needs object, a mesh with UVs; the
                reply reads back coreShare and halfShare of the island texels; saveMask true also writes the mask as
-               <pattern with suffix IslandEdge<k>>.png)
+               <pattern with suffix IslandEdge<k>>.png) | radial (distance from center [x, y, z], in scene units,
+               off the position map: 1 within innerRadius (0), 0 past outerRadius; axis x | y | z measures from that
+               axis through center instead of from the point; reachedShare reads back how much it touches)
         mask   levels [lo, hi] stretches it, invert flips it, amount (0.5) scales it
         blend  how the base color takes it: multiply (by color, default a dark warm gray) | mix (toward color) |
                overlay (the mask as light and dark, for noise) | screen (lighter toward color) | add
         roughness, metallic   pulled toward that value where the mask is
+      positionBounds {min, size}   the box the position map was baked in, for a radial layer: what a POSITION bake
+                                   answers. Default: object's world box now (right for a bake of that object alone)
       format  PNG | JPEG: the file type written (1.5.4). Default: each file keeps its source's type, so a .jpg set comes back
               as .jpg (a 4096 PNG colour map pushes an embedded FBX past an upload limit); roughness and metallic made from
               layers alone follow the base color. quality (1-100, default 90) is for JPEG. The reply's formats says what was written.
@@ -3998,7 +4301,12 @@ def op_compose_maps(params):
     if len(raw_layers) > 32:
         raise MifOpError("at most 32 layers, got %d. %s" % (len(raw_layers), tail))
     layers = [_cm_layer_plan(r, k, tail) for k, r in enumerate(raw_layers)]
-    need = {"cavity": "ao", "edge": "curvature", "height": "position"}
+    need = {"cavity": "ao", "edge": "curvature", "height": "position", "radial": "position"}
+    pos_box = None
+    if any(ly["type"] == "radial" for ly in layers):
+        pos_box = _cm_position_box(params.get("positionBounds"), obj_name, tail)
+    elif params.get("positionBounds") is not None:
+        raise MifOpError("positionBounds places a radial layer, and there is none. %s" % tail)
     for k, ly in enumerate(layers):
         if ly["type"] == "islandedge":
             ob_e = bpy.data.objects.get(obj_name) if obj_name else None
@@ -4093,6 +4401,14 @@ def op_compose_maps(params):
             m = ((src("curvature")[..., 0] - 0.5) * ly["gain"]).clip(0, 1)
         elif t == "height":
             m = 1.0 - src("position")[..., "xyz".index(ly["axis"])].clip(0, 1)
+        elif t == "radial":
+            # the position map holds (world - min) / size per axis: back to scene units, then the distance to the point,
+            # or to the axis through it (that axis's own offset left out)
+            d2 = 0.0
+            for i in range(3):
+                if ly["axis"] is None or i != "xyz".index(ly["axis"]):
+                    d2 = d2 + (pos_box[0][i] + src("position")[..., i] * pos_box[1][i] - ly["center"][i]) ** 2
+            m = ((ly["outerRadius"] - np.sqrt(d2)) / (ly["outerRadius"] - ly["innerRadius"])).clip(0, 1)
         elif t == "noise":
             m = _cm_noise(h, w, ly["scale"], ly["octaves"], seed0 * 7919 + ly["seed"] * 104729 + 17)
         elif t == "islandedge":
@@ -4133,6 +4449,10 @@ def op_compose_maps(params):
             metal = metal * (1.0 - m * a) + ly["metallic"] * m * a
         row = {"type": t, "blend": blend, "amount": a, "maskMean": round(float(m.mean()), 4),
                "color": [round(float(x), 4) for x in c], "roughness": ly["roughness"], "metallic": ly["metallic"]}
+        if t == "radial":
+            row.update(center=ly["center"], axis=ly["axis"], innerRadius=ly["innerRadius"], outerRadius=ly["outerRadius"],
+                       # of the island texels, those the mask reaches at all
+                       reachedShare=round(float((m[cover] if cover is not None else m).astype(bool).mean()), 4))
         if t == "islandedge":
             n_cov = max(int(e_cover.sum()), 1)
             row.update({"widthPx": ly["widthPx"], "falloffPx": ly["falloffPx"], "uvLayer": _ln,
